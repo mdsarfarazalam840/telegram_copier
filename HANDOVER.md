@@ -290,8 +290,8 @@ Verified against real Telegram: for 4 sources the prescan returned exactly the s
 
 ### Verified end to end (2026-12-14, real run on GitHub)
 
-Proven on the hosted runner, not locally: a message posted by `IPO Mantra` was copied into the
-production destination `ALL in One Everything` (dest id 744898, `forwarded=NO`, text matched).
+Proven on the hosted runner, not locally: a message posted by a public news channel was copied into the
+production destination (`-100XXXXXXXXXX`, message 744898, `forwarded=NO`, text matched).
 
 | Run | Log |
 | --- | --- |
