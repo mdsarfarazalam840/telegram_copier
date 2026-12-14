@@ -3548,6 +3548,15 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
             run_window_ids_by_source[key] = [int(getattr(msg, "id", 0)) for msg in messages if int(getattr(msg, "id", 0)) > 0]
             fetched_total += len(messages)
             if not messages:
+                # Nothing inside the lookback window. Remember where the source is
+                # now, otherwise it keeps last_id=0 forever and every run has to
+                # fetch its history again instead of letting the prescan skip it.
+                if latest_id and latest_id > last_seen_id:
+                    _set_source_state(state, key, latest_id, recent_ids)
+                    updated_source_keys.append(key)
+                    changed = True
+                    source_state_dirty = True
+                    source_stats["status"] = "caught_up"
                 continue
             sources_with_new_messages += 1
 

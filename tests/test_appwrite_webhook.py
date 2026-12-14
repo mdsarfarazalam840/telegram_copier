@@ -4038,3 +4038,53 @@ def test_copy_source_messages_fetches_when_prescan_disabled(
     asyncio.run(module._copy_source_messages(client=SimpleNamespace(), settings=settings))
 
     assert prescan_calls == 0
+
+
+def test_copy_source_messages_records_cursor_for_empty_lookback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An idle source must get a cursor, or the prescan can never skip it again."""
+    module = load_module()
+    clear_env(monkeypatch)
+    monkeypatch.setenv("PEER_DIALOGS_PRESCAN", "1")
+
+    saved: list[dict] = []
+
+    async def fake_load_state(client):  # noqa: ANN001
+        return {"sources": {}}, 1
+
+    async def fake_save_state(client, state, state_message_id):  # noqa: ANN001
+        saved.append(state)
+        return 1, True
+
+    async def fake_prime(client, source_ids):  # noqa: ANN001
+        return {-1001: "peer"}, {}
+
+    async def fake_latest(client, source_ids, resolved):  # noqa: ANN001
+        return {-1001: 777}
+
+    async def fake_fetch(client, source_id, last_seen_id, cutoff_dt, **kwargs):  # noqa: ANN001, ANN003
+        return []
+
+    monkeypatch.setattr(module, "_load_state", fake_load_state)
+    monkeypatch.setattr(module, "_save_state", fake_save_state)
+    monkeypatch.setattr(module, "_prime_source_entities", fake_prime)
+    monkeypatch.setattr(module, "_latest_message_ids", fake_latest)
+    monkeypatch.setattr(module, "_fetch_recent_messages", fake_fetch)
+    monkeypatch.setattr(module, "_load_recent_run_snapshot_ids", AsyncMock(return_value={}))
+    monkeypatch.setattr(module, "_save_run_window_ids", AsyncMock(return_value=[]))
+
+    settings = module.AppwriteSettings(
+        api_id=1,
+        api_hash="x",
+        session_string="y",
+        source_channel_ids=(-1001,),
+        destination_channel_id=-2002,
+        limit_per_source=50,
+        lookback_minutes=10,
+    )
+
+    asyncio.run(module._copy_source_messages(client=SimpleNamespace(), settings=settings))
+
+    entry = (saved[-1].get("sources") or {}).get("-1001") or {}
+    assert int(entry.get("last_id", 0)) == 777
