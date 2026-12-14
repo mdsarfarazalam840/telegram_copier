@@ -70,6 +70,7 @@ def _summary(result: dict[str, Any]) -> str:
         "skipped_blocked_gif",
         "source_errors_count",
         "state_saved",
+        "state_checkpoints",
         "halted",
         "flood_wait_seconds",
         "partial",

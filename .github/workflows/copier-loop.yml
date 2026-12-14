@@ -98,6 +98,10 @@ jobs:
           # same messages would be copied again on every 60 s iteration.
           # 1 = keep the checkpoint in Telegram Saved Messages (state_saved=1 in the log).
           ENABLE_TELEGRAM_STATE_FALLBACK: "1"
+          # Resume support: persist the cursor as it advances. If this job dies
+          # halfway (timeout, crash, cancelled), the next run continues after the
+          # last saved message instead of re-copying the window.
+          STATE_CHECKPOINT_SECONDS: "15"
           LIMIT_PER_SOURCE: "200"
           RUN_TIME_BUDGET_SECONDS: "50"
           # Each loop iteration must finish well inside the interval.
