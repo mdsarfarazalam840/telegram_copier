@@ -1,5 +1,10 @@
 # Handover Notes (Telegram Copier - Appwrite User Sync)
 
+> **Read `HANDOVER.md` first** for the current working-session state (what changed, what is
+> verified, what is still undeployed, and the local test-runner workaround). This file is the
+> durable behaviour/env contract; `HANDOVER.md` is the "where we left off" note.
+> Hosting/platform research lives in `RESEARCH_SERVERLESS_HOSTING.md`.
+
 ## Scope
 - This project supports two runtime paths:
   - Local/docker long-running Telethon client (`main.py`)
@@ -93,6 +98,7 @@
 - `AUTO_CONTINUE` (optional, default `1`; a budget-stopped run queues the next execution)
 - `AUTO_CONTINUE_MAX_RUNS` (optional, default `10`, range `1..50`; chain cap)
 - `BACKFILL_RESET` (optional; `1` clears stored backfill progress for one run)
+- `COPY_BATCH_SIZE` (optional; default `100`, range `1..100`; `1` disables batching). Consecutive clean messages are copied with one `messages.forwardMessages(drop_author=True)` call per batch instead of one download+re-upload per message. Albums, GIFs, ad/copyright messages and anything the sanitizer would rewrite always stay on the per-message path, and any batch failure (forward-restricted source, invalid IDs) degrades that chunk back to the per-message copy path.
 - `BLOCK_FOOTER_AD_MESSAGES` (optional; default `1` skips messages that are only ad-footer content)
 - `BLOCK_ANY_FOOTER_AD_MESSAGE` (optional; `1` skips any message containing an ad-footer signature)
 - `BLOCK_GENERIC_AD_WORD` (optional; `1` enables standalone `ad` blocking)
@@ -131,6 +137,7 @@
 - Added `FORCE_FULL_LOOKBACK_COPY=1` to copy every message in the lookback window on a run, bypassing both the cursor gate and the recent-processed dedup (ad/GIF blocking still applies). Use for manual backfill/resync; turn off for normal scheduled runs.
 - Added promotional/ad footer signature stripping: banned ad words + attached Telegram links (e.g. `18+ BACK-UP🔞` with `t.me/backupx08`) are dropped from copied text, and pure ad-footer messages are skipped. Added `BLOCK_ANY_FOOTER_AD_MESSAGE=1` to skip any message containing a footer signature.
 - Preserved normal Telegram links by default (strip only via `STRIP_T_LINKS=1`) while still removing ad-footer links.
+- Added batched copy (`COPY_BATCH_SIZE`, default 100): consecutive clean messages go out via `messages.forwardMessages(drop_author=True)` — Telegram's own "copy" call, the same one the mobile app uses when you select a few hundred messages — so 250 messages cost 3 API calls instead of 250. Non-batchable items (albums, GIFs, ad/copyright hits, sanitized text) keep the per-message path, and any batch failure degrades to it for that chunk only. Wired into all four delivery phases: `_copy_source_messages` (live), `_run_backfill_phase`, `_run_date_phase`, `_run_full_copy_phase`. Verified end to end: every phase copies 250 messages in `[100,100,50]` calls; `python -m pytest -q` green (133 passed) plus 7 new batching tests. Not wired: `_deliver_group`'s own album branch (albums are capped at 10 by Telegram anyway).
 - Added resumable history backfill (`BACKFILL_ENABLED`) beyond the 24-hour `LOOKBACK_MINUTES` cap. Each source keeps a `backfill_max_id` cursor and is processed newest-to-oldest in chunks. Backfill never advances the live cursor. `RUN_TIME_BUDGET_SECONDS` stops a run before the 300 s function timeout and the next execution resumes from the stored cursor. `BACKFILL_SINCE_IST` / `BACKFILL_DAYS` set the floor, and `BACKFILL_RESET=1` restarts progress.
 
 ## Deployment Status

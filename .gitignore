@@ -10,3 +10,5 @@ __pycache__/
 telegram_copier.session
 opencode.json
 .specify/
+channels.json
+channels.csv

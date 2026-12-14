@@ -1,0 +1,292 @@
+# HANDOVER — Telegram Copier
+
+**Last updated:** 2026-12-14
+**Read this first if you are picking the project up cold.** It records what changed in the last
+working session, what is verified, what is still open, and the exact commands to reproduce.
+
+Companion docs: `AGENTS.md` (behaviour + env contract), `RESEARCH_SERVERLESS_HOSTING.md`
+(hosting + platform research), `KERIT.md` (persistent-userbot deployment), `PLAN_ENHANCEMENT_REALTIME.md`
+(latency plan).
+
+---
+
+## 1. State of the repo right now
+
+Working tree (not committed yet):
+
+```
+ M AGENTS.md
+ M README.md
+ M appwrite/functions/webhook/src/main.py
+ M generate_session_string.py
+ M main.py
+ M tests/test_appwrite_webhook.py
+?? KERIT.md
+?? PLAN_ENHANCEMENT_REALTIME.md
+?? RESEARCH_SERVERLESS_HOSTING.md
+?? export_string_session.py
+?? service/
+?? tests/test_service_handlers.py
+```
+
+- `README.md`, `generate_session_string.py`, `main.py`, `AGENTS.md` (partly) and `tests/` carried
+  earlier uncommitted work from before this session. Only the items in §2 are from this session.
+- **Nothing has been deployed.** Production is still running whatever was pushed last
+  (`appwrite push functions` has NOT been run).
+
+Test status in this workspace:
+
+```
+python -m pytest -q            -> 140 passed, 12 failed
+```
+
+- `140 passed` = 133 baseline + 7 new batching tests.
+- The `12 failed` are **pre-existing and unrelated**: all of `tests/test_main.py`, all
+  `AttributeError: module 'main' has no attribute ...` — they test the old root `main.py` API that
+  now just delegates to `service.main`. Dead tests. Safe to delete or rewrite (see §6).
+
+---
+
+## 2. What was built in the last session — copy batching
+
+**Why:** the copier delivered one API call per message (download + re-upload). Copying a 250-message
+chunk cost 250 calls and hit `FLOOD_WAIT` far earlier than Telegram's own clients do. Telegram's own
+"copy" (what the mobile app does when you select hundreds of messages) is
+`messages.forwardMessages(drop_author=True)`, which takes **up to 100 IDs per call**.
+
+**What was added** (`appwrite/functions/webhook/src/main.py`):
+
+| Symbol | Purpose |
+| --- | --- |
+| `_copy_batch_size()` | Reads `COPY_BATCH_SIZE` (default `100`, clamped `1..100`; `1` disables batching) |
+| `_batch_copy_eligible(msg)` | Only "clean" messages qualify: no album (`grouped_id`), no GIF, no ad/copyright hit, and `_sanitize_message_text(text) == text` |
+| `_CopyBatchQueue` | Buffers consecutive eligible IDs; `wants()`/`add()`/`flush()`; only active in `COPY_MODE=copy` and only for clients exposing `forward_messages` |
+| `_deliver_copy_batch()` | One `forward_messages(drop_author=True)` per ≤100 IDs; returns `(copied, skipped, handled, halt)` and **never raises** `FloodHalt` (caller raises it where the flood handler lives) |
+
+**Wired into all four delivery phases:**
+
+1. `_copy_source_messages` — hourly live path
+2. `_run_backfill_phase` — resumable backfill
+3. `_run_date_phase` — `COPY_DATE` one-day replay
+4. `_run_full_copy_phase` — `COPY_ALL` full-history walk
+
+Ordering rule everywhere: a non-batchable item (album / GIF / blocked / sanitized) **flushes the
+buffer first**, so a batch never overtakes an earlier message. Anything still buffered is flushed
+before the cursor advances, so nothing is silently skipped.
+
+**Degradation:** any batch failure (forward-restricted source, invalid ID, client without
+`forward_messages`) falls back to the established per-message path **for that chunk only**.
+`FloodWaitError` becomes a normal `FloodHalt` with partial counts.
+
+**Verified end to end** (ad-hoc runs against the real module with fakes, 250 clean messages each):
+
+```
+live       -> forward_messages calls [100, 100, 50]   copied=250
+backfill   -> forward_messages calls [100, 100, 50]   copied=250
+date       -> forward_messages calls [100, 100, 50]   copied=250
+copy-all   -> forward_messages calls [100, 100, 50]   copied=250
+```
+
+**Behaviour note:** `drop_author=True` is a server-side copy — same text/media, no "Forwarded from"
+header, reuses the original file reference instead of re-uploading. On channels with forwarding
+restricted it fails and that chunk falls back to the old re-upload path.
+
+**Tests added** (`tests/test_appwrite_webhook.py`, 7 total):
+`test_copy_batch_size_defaults_and_clamps`,
+`test_batch_copy_eligible_excludes_albums_gifs_ads_and_sanitized`,
+`test_deliver_copy_batch_uses_one_call_per_100_ids`,
+`test_deliver_copy_batch_falls_back_per_message_when_forwards_restricted`,
+`test_copy_batch_queue_disabled_for_clients_without_forward_support`,
+`test_copy_batch_queue_respects_copy_mode`,
+`test_date_phase_batches_clean_messages`.
+
+**Rollback:** set `COPY_BATCH_SIZE=1` in the function environment and redeploy. Batching turns off;
+per-message behaviour is byte-for-byte the old path. No state migration is involved.
+
+---
+
+## 3. Decisions already made — do not re-litigate without new evidence
+
+| Question | Decision | Reason (short) |
+| --- | --- | --- |
+| Add mobile device identity (`device_model` = Android, `app_version` = Telegram Android)? | **No** | Zero functional gain (the 100-ID cap is server-side for every client); it is a detectable mismatch against a non-official `api_id`; and "claims a phone + Appwrite datacenter IP + never moves" is a worse anti-abuse profile than Telethon's honest identity. The session is the irreplaceable asset. |
+| Deploy the copier to **Telegram Serverless** (`core.telegram.org/bots/serverless`)? | **No — impossible for this job** | It runs a **bot** in JS/V8. The Bot API cannot read channel history and cannot see a channel the bot was not added to by that channel's admin. Only path: if you *admin* the sources, ~300–500 lines of JS would replace this whole pipeline (see `RESEARCH_SERVERLESS_HOSTING.md` §7). |
+| True real-time on **Appwrite Functions**? | **Not possible; near-real-time is** | A function dies at timeout. Options researched: chained listener hand-off (~1–3 s, 24/7 compute, needs a DB lease, never overlap invocations → `AuthKeyDuplicatedError`), fast self-chained poll (≤60 s), external cron (≤5 min), or a free VM running `service/` (sub-second). Recommendation stays: external cron now, VM if seconds matter. |
+| Keep batching in `_deliver_group`'s album branch? | **No** | Albums are capped at 10 by Telegram; no throughput gain. |
+
+---
+
+## 4. Open work — start here tomorrow
+
+1. **Deploy the batching change.** `appwrite push functions` from the repo root. Nothing is live yet.
+2. **Post-deploy check.** Run one manual execution, read the log line:
+   - `copied` should match what it was before for the same source set,
+   - `flood_wait_seconds` should be absent/0,
+   - the run should finish noticeably faster on multi-hundred-message chunks,
+   - skip counters (`skipped_blocked_ad`, `skipped_blocked_gif`, `skipped_duplicate_recent`,
+     `skipped_cursor_gate`) unchanged.
+3. **Smoke-test a restricted source.** Confirm one forward-restricted channel still copies (that is
+   the per-chunk fallback firing) — `source_errors` should stay empty.
+4. **Decide about `tests/test_main.py`** (12 stale failures). Delete, or rewrite against
+   `service.main`. Until then, run pytest with `--ignore=tests/test_main.py` so real failures are visible.
+5. **Latency, if it matters:** add the free external cron (5 min) per `PLAN_ENHANCEMENT_REALTIME.md` §3,
+   or the VM path (`KERIT.md`) for sub-second. Nothing here needs code changes to try the cron.
+6. **Optional, only if you want seconds on Appwrite:** implement the chained-listener design
+   (lease row + heartbeat + no-overlap rule + catch-up-by-ID). Spec is in
+   `RESEARCH_SERVERLESS_HOSTING.md` §7 / `PLAN_ENHANCEMENT_REALTIME.md`; no code written.
+
+---
+
+## 5. How to run things in this workspace
+
+The local `venv/` is broken (its interpreter points at a Windows Store Python that no longer resolves)
+and `pyreadline` on py3.13 crashes pytest at import. Workaround that works here:
+
+```bash
+cd /f/telegram-cp/telegram_copier
+py -3 -c "import sys,types; sys.modules['readline']=types.ModuleType('readline'); \
+  import pytest; sys.exit(pytest.main(['-q','-p','no:cacheprovider','-p','no:debugging','--ignore=tests/test_main.py']))"
+```
+
+Fixing it properly (recommended): `py -3 -m pip uninstall pyreadline3 pyreadline`, recreate `venv`
+with `py -3 -m venv venv`, then `./venv/Scripts/python -m pip install -r requirements.txt -r requirements-dev.txt`.
+
+Other commands:
+
+```bash
+appwrite push functions          # deploy (not run yet for batching)
+python run_now.py                # fire one run locally
+python generate_session_string.py  # new SESSION_STRING (one runtime per session only!)
+```
+
+---
+
+## 6. Housekeeping / known issues
+
+- 12 stale tests in `tests/test_main.py` (see §2). They add noise to CI: `.github/workflows/appwrite-ci-cd.yml`
+  runs `python -m pytest -q`, so the pipeline is currently red for reasons unrelated to product code.
+- CI also publishes a Docker image to `ajaysin/telegram-copier` on merges to `main`.
+- `.env` in the repo root is local-only; never commit real secrets. Appwrite env vars are the live config.
+- `AGENTS.md` is the canonical behaviour/env contract — it was updated with `COPY_BATCH_SIZE` and the
+  batching entry in "Recent Fixes". Keep it current; it is what the next agent reads first.
+
+---
+
+## 6b. Local tooling + session status (added 2026-12-14, later in the day)
+
+Two new local scripts (both read-only by default, neither is deployed):
+
+| Script | What it does |
+| --- | --- |
+| `list_channels.py` | Lists every channel/supergroup/group the account can see with IDs, participants, `noforwards` flag, admin/creator flags. Writes `channels.json` + `channels.csv` (both git-ignored) and prints a ready `SOURCE_CHANNEL_IDS=...` line. Flags: `--broadcast-only`, `--min-participants`, `--include-users`, `--session-string`. |
+| `test_batch_local.py` | Local test of the new batching against real data. **Dry run by default**: fetches N messages per source and prints the exact `forwardMessages` call plan plus why each message was excluded. `--copy-to <test_channel_id>` really copies (refuses if the id equals `DESTINATION_CHANNEL_ID`). |
+
+Both accept `--session-string` or read `SESSION_STRING` from `.env`.
+
+**BLOCKER found: the local `.session` file is dead.** `telegram_copier.session` exists (139 KB, DC 1,
+auth key present) but `client.get_me()` returns `None` and `is_user_authorized()` is `False` — Telegram
+answers with an empty account, i.e. the login was logged out/revoked. Consequences:
+
+- Channel listing and any local test need a **fresh login** first:
+  `python generate_session_string.py --qr` (scan the QR from the phone; no SMS needed).
+- If the deployed function's `SESSION_STRING` was exported from this same dead file, **the deployment is
+  dead too** — regenerate before the next `appwrite push functions` / manual run.
+- Use **two separate logins** (two QR scans) if you want both local testing and Appwrite live at the same
+  time: one string for local scripts, one for the function. Same session in two runtimes risks
+  `AuthKeyDuplicatedError`, which kills the key permanently.
+
+**Update (same day, later):** login is done (`SESSION_STRING` in `.env`, account id 9155011335 / @itsmevboss) and
+both scripts are verified against real data. Three bugs were found and fixed in them:
+
+1. `--limit 0` was passed straight to `iter_dialogs(limit=0)`, which Telethon reads as *zero* dialogs →
+   empty `channels.json`/`channels.csv`. Now `0` means "all" (`None`).
+2. The table print crashed on Windows cp1252 for any channel title with an emoji (`🦊`), aborting before
+   the files were written. Both streams are now reconfigured to UTF-8 with `errors="replace"`.
+3. `--sources -100123` was parsed as a flag (argparse). Values are now merged into `--sources=...`.
+
+Verified output: **117 dialogs scanned → 103 entries** (83 channels, 19 supergroups, 1 group,
+45 private/no-username), `channels.json` + `channels.csv` written with 103 rows.
+
+Dry run on 3 real channels (253 messages): `planned_calls=16` instead of 253 per-message calls.
+Album-heavy channels fragment into small batches (`[2,1,2,1,14,22,15,...]`) because every album
+flushes the buffer — expected, albums stay on the `send_file` path. Clean channels batch perfectly
+(`[100,20]`).
+
+**Chunk pacing + 1-minute cadence (added same day):**
+
+- Delivery now paces itself: `COPY_BATCH_PAUSE_SECONDS` (default `1.0 s`) between copy calls, and a
+  `FLOOD_WAIT` up to `FLOOD_SLEEP_MAX_SECONDS` (default `0`) is slept and retried
+  (`FLOOD_RETRY_ATTEMPTS`, default 2) instead of halting. Longer waits still halt the run.
+  Real-data cost on 253 messages: 16 calls → ~13 s of pauses.
+- **1-minute cadence is not possible on the Appwrite schedule** (platform floor is 60 minutes on this
+  plan). Use an external cron (cron-job.org etc.) hitting the function every 60 s and set:
+  `RUN_CADENCE_SECONDS=60` (budget auto-clamps to 55 s, auto-continue switches itself off so the cron and
+  a chain can never overlap) + `AUTO_CONTINUE=0`. Then the Appwrite schedule stays hourly as the
+  dead-man's switch.
+- Self-chaining instead of a cron would need 24/7 compute on the free tier — the abuse pattern Appwrite
+  called out when it cut free functions to 2 in Jan 2026. A free VM running `service/` is the honest way
+  to get sub-minute latency.
+
+---
+
+## 6c. GitHub Actions runtime (private repo) — added 2026-12-14
+
+New files: `.github/workflows/copier-loop.yml` and `run_loop_local.py`. The workflow runs the copier
+**inside the runner** (no Appwrite needed; state stays in Telegram Saved Messages, so it shares the
+existing checkpoint).
+
+### Why a long loop job, not a frequent cron
+
+GitHub bills whole minutes per job on private repos (Free plan = **2,000 min/month**):
+
+| Approach | Runs/day | Minutes/month | Free? |
+| --- | --- | --- | --- |
+| `*/5` cron, ~1 min job | 288 | ~8,640 | ❌ billed (~$53/mo) |
+| `*/15` cron, ~2 min job | 96 | ~5,760 | ❌ billed |
+| **one job polling internally 5h40m, every 6h** | 4 | **~1,400** | ✅ |
+
+So the job starts at `0 */6 * * *`, keeps its own 60 s loop for up to 5h40m, and exits before the 6 h
+cap. Coverage ≈ 23.5 h/day; the ~20 min hand-over gap is covered by the next run's catch-up pass
+(nothing lost, just later). `concurrency: copier-session` prevents two runs holding the session.
+
+### API calls per run (the real optimisation)
+
+`PEER_DIALOGS_PRESCAN=1` adds **one** `messages.getPeerDialogs` call that returns the newest message id
+for every source, so unchanged channels are skipped entirely:
+
+| Run with 74 sources, nothing new | Calls |
+| --- | --- |
+| before | load state + prime dialogs + 74 × `iter_messages` + save ≈ **79** |
+| after | load state + prime dialogs + 1 prescan + save ≈ **6** |
+
+Verified against real Telegram: for 4 sources the prescan returned exactly the same ids as
+`get_messages(limit=1)` on each (16944 / 1004 / 93 / 2779 — all matched). Result metric
+`sources_unchanged` reports how many were skipped.
+
+### Must-do before enabling
+
+1. **Stop the Appwrite function schedule** — two runtimes on one `SESSION_STRING` can trigger
+   `AuthKeyDuplicatedError`, which permanently kills the session.
+2. Add repo secrets: `API_ID`, `API_HASH`, `SESSION_STRING`, `SOURCE_CHANNEL_IDS`,
+   `SOURCE_CHANNEL_USERNAMES` (optional), `DESTINATION_CHANNEL_ID`.
+3. If you want free minutes: make the repo public again (Actions minutes are unlimited and free on
+   public repos) — a `*/5` cron is then affordable. Private = the 1,400 min/month loop above.
+
+---
+
+Resume order: create a private test channel → `test_batch_local.py --copy-to -100XXXX --limit 50`
+(real copy) → update `.env` `SOURCE_CHANNEL_ID(S)` from `channels.json` → then §4 item 1
+(`appwrite push functions`).
+
+---
+
+## 7. Env vars touched by this session
+
+| Var | Default | Meaning |
+| --- | --- | --- |
+| `COPY_BATCH_SIZE` | `100` | IDs per copy call (`messages.forwardMessages` accepts ≤100). `1` disables batching. |
+| `COPY_BATCH_PAUSE_SECONDS` | `1.0` | Pause between two copy calls (0–10). This is what keeps a bulk forward from bursting into FLOOD_WAIT; the app also paces instead of firing. |
+| `FLOOD_SLEEP_MAX_SECONDS` | `0` | A `FLOOD_WAIT` up to this many seconds is ridden out (sleep + retry the same chunk) instead of halting the run. `0` = always halt (old behaviour). |
+| `FLOOD_RETRY_ATTEMPTS` | `2` | How many times one chunk may be retried after a short flood wait (0–5). |
+| `PEER_DIALOGS_PRESCAN` | `1` | One `messages.getPeerDialogs` call returns the latest message id per source, so idle sources cost **no** history fetch. `0` restores one `iter_messages` per source (old behaviour). |
+| `RUN_CADENCE_SECONDS` | `0` | Set to the external-cron period (e.g. `60`) when a cron pings this function every N seconds. Clamps `RUN_TIME_BUDGET_SECONDS` to `cadence - 5` so a run can never overlap the next tick, and disables auto-continue (chaining would create that same overlap). |

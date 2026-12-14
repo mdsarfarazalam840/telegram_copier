@@ -844,6 +844,162 @@ def _parse_source_ids() -> tuple[int, ...]:
     return ()
 
 
+# The copier runs on a personal Telegram account, so it must never publish to
+# anything except the configured destination channel. Publishing into a source
+# channel (writing back into the chat the content came from, or into any other
+# channel the account belongs to) is what gets a real account removed from its
+# channels, so the destination peer is resolved once per run and locked, and
+# every send path is checked against it.
+_EXPECTED_WRITE_PEER_ID: int | None = None
+
+
+def _canonical_peer_id(peer: Any) -> int:
+    """Marked peer id (`-100...` for channels) for a raw id or a resolved peer.
+
+    Comparing canonical peer ids instead of the raw configured integers is what
+    catches the same chat written in two forms (for example `-1234567890` and
+    `-1001234567890`, or a username and its id).
+    """
+    from telethon import utils
+
+    return int(utils.get_peer_id(peer))
+
+
+def _remember_write_target(peer: Any) -> int:
+    """Lock this process to a single writable peer and return its peer id."""
+    global _EXPECTED_WRITE_PEER_ID
+    _EXPECTED_WRITE_PEER_ID = _canonical_peer_id(peer)
+    return _EXPECTED_WRITE_PEER_ID
+
+
+def _guard_write_target(destination_channel_id: Any) -> None:
+    """Refuse any send that is not aimed at this run's verified destination.
+
+    This is the last line of defence for the account: even if a configuration
+    or resolution bug points a copy at some other chat, the send fails locally
+    instead of being published into a source channel (which is what makes
+    channel admins remove the account).
+    """
+    if _EXPECTED_WRITE_PEER_ID is None:
+        return
+    try:
+        peer_id = _canonical_peer_id(destination_channel_id)
+    except Exception as exc:
+        raise RuntimeError(
+            "Refusing to send: cannot resolve the write target "
+            f"{destination_channel_id!r} ({type(exc).__name__}: {exc})."
+        ) from exc
+    if peer_id != _EXPECTED_WRITE_PEER_ID:
+        raise RuntimeError(
+            "Refusing to send: write target "
+            f"{destination_channel_id!r} resolves to peer {peer_id}, but this run "
+            f"may only post to peer {_EXPECTED_WRITE_PEER_ID}. "
+            "Copies must never be written into a source channel."
+        )
+
+
+def _validate_peer_ids(source_ids: tuple[int, ...], destination_channel_id: int) -> None:
+    """Reject peers that are not channels/supergroups.
+
+    Telegram peer ids for channels, supergroups and legacy groups are negative.
+    A positive id is a user, so an unvalidated destination makes the copier send
+    unsolicited private messages, and an unvalidated source makes it forward
+    private conversations. Both get the account reported and limited.
+    """
+    for source_id in source_ids:
+        if source_id >= 0:
+            raise ValueError(
+                f"Source channel id {source_id} must be negative, like -1001234567890. "
+                "A positive id is a user, so the copier would read and forward private messages."
+            )
+    if destination_channel_id >= 0:
+        raise ValueError(
+            f"DESTINATION_CHANNEL_ID must be a channel/supergroup id (negative, like -1001234567890), "
+            f"got {destination_channel_id}. A positive id is a user, so the copier would send "
+            "private messages to a stranger and the account would be reported."
+        )
+    if destination_channel_id in set(source_ids):
+        raise ValueError(
+            f"DESTINATION_CHANNEL_ID {destination_channel_id} is also configured as a source channel. "
+            "Copying back into a source channel is what gets the account removed by its admins."
+        )
+
+
+async def _resolve_destination_entity(client: Any, destination_channel_id: int) -> Any:
+    """Resolve the destination, caching dialogs first when the session is fresh.
+
+    A StringSession carries no entity cache, and Telethon cannot build an input
+    peer for a private channel from a bare numeric id without its access hash.
+    Loading dialogs once caches every peer the account can see, which is the
+    same trick `_prime_source_entities` uses for the sources.
+    """
+    try:
+        return await _resolve_awaitable(client.get_entity(destination_channel_id))
+    except Exception as first_exc:
+        get_dialogs = getattr(client, "get_dialogs", None)
+        if not callable(get_dialogs):
+            raise
+        try:
+            await _resolve_awaitable(get_dialogs(limit=None))
+        except Exception:
+            raise first_exc
+        return await _resolve_awaitable(client.get_entity(destination_channel_id))
+
+
+async def _verify_destination_peer(
+    client: Any,
+    destination_channel_id: int,
+    source_ids: tuple[int, ...] = (),
+) -> Any:
+    """Fail fast when the destination cannot receive copies from this account.
+
+    The copier only ever writes to this peer, so validating it once per run
+    prevents both private-message spam (destination resolved as a user) and
+    endless failed sends (broadcast channel where the account is not an admin).
+    """
+    from telethon.tl import types as tl_types
+
+    _validate_peer_ids(tuple(source_ids), destination_channel_id)
+
+    entity = await _resolve_destination_entity(client, destination_channel_id)
+    if isinstance(entity, tl_types.User):
+        raise ValueError(
+            f"DESTINATION_CHANNEL_ID {destination_channel_id} resolves to a user, not a channel. "
+            "The copier would send private messages to that account."
+        )
+    if isinstance(entity, tl_types.Channel) and getattr(entity, "broadcast", False):
+        rights = getattr(entity, "admin_rights", None)
+        can_post = bool(getattr(entity, "creator", False)) or bool(
+            getattr(rights, "post_messages", False)
+        )
+        if not can_post:
+            raise ValueError(
+                f"DESTINATION_CHANNEL_ID {destination_channel_id} is a broadcast channel where this "
+                "account cannot post. Add the account as an admin with 'Post messages'."
+            )
+
+    # The destination must be a different chat from every configured source.
+    # Raw ids are compared in `_validate_peer_ids`, but the same chat can be
+    # written in several forms (or reached through a username fallback), so the
+    # resolved peers are compared by canonical id here.
+    destination_peer_id = _canonical_peer_id(entity)
+    for source_id in source_ids:
+        try:
+            source_entity = await client.get_input_entity(source_id)
+        except Exception:
+            # Unresolvable sources are reported per source by the run itself.
+            continue
+        if _canonical_peer_id(source_entity) == destination_peer_id:
+            raise ValueError(
+                f"DESTINATION_CHANNEL_ID {destination_channel_id} and source {source_id} are "
+                "the same Telegram chat. Copying a channel into itself is what gets the "
+                "account removed from it; point DESTINATION_CHANNEL_ID at a separate channel."
+            )
+
+    _remember_write_target(entity)
+    return entity
+
+
 def _parse_backfill_since_ms(raw: str, days: int) -> int:
     """Resolve the backfill floor to epoch milliseconds.
 
@@ -944,6 +1100,8 @@ def _load_settings_from_env() -> AppwriteSettings:
             "BACKFILL_DAYS, BACKFILL_CHUNK_SIZE, and RUN_TIME_BUDGET_SECONDS must be integers."
         ) from exc
 
+    _validate_peer_ids(source_channel_ids, destination_channel_id)
+
     if limit_per_source < 1 or limit_per_source > 200:
         raise ValueError("LIMIT_PER_SOURCE must be between 1 and 200.")
     if lookback_minutes < 1 or lookback_minutes > 1440:
@@ -954,6 +1112,14 @@ def _load_settings_from_env() -> AppwriteSettings:
         raise ValueError("BACKFILL_CHUNK_SIZE must be between 1 and 1000.")
     if backfill_time_budget_seconds < 30 or backfill_time_budget_seconds > 280:
         raise ValueError("RUN_TIME_BUDGET_SECONDS must be between 30 and 280.")
+    cadence_seconds = _run_cadence_seconds()
+    if cadence_seconds:
+        # Never let a run outlive the gap to the next scheduled start.
+        if cadence_seconds < 35:
+            raise ValueError("RUN_CADENCE_SECONDS must be at least 35 (5 s of slack).")
+        backfill_time_budget_seconds = min(
+            backfill_time_budget_seconds, max(30, cadence_seconds - 5)
+        )
     if copy_date and _env_flag("BACKFILL_ENABLED"):
         raise ValueError("Set either COPY_DATE or BACKFILL_ENABLED, not both.")
     if copy_all and copy_date:
@@ -1365,6 +1531,50 @@ async def _prime_source_entities(client: Any, source_ids: tuple[int, ...]) -> tu
                     f"and that it appears in the account's dialogs. Original error: {exc}"
                 )
     return resolved, errors
+
+
+def _peer_dialogs_prescan_enabled() -> bool:
+    return os.getenv("PEER_DIALOGS_PRESCAN", "1").strip().lower() in ("1", "true", "yes", "on")
+
+
+async def _latest_message_ids(
+    client: Any,
+    source_ids: tuple[int, ...],
+    resolved_entities: dict[int, Any],
+) -> dict[int, int]:
+    """One `messages.getPeerDialogs` call -> {source_id: latest_message_id}.
+
+    Without this, every run asks each source for its history: one `iter_messages`
+    call per source (74 calls for 74 channels) even when nothing changed. This
+    asks Telegram once which channels actually moved, so idle sources cost nothing
+    and only changed ones get a history fetch.
+
+    Best effort: any failure returns {} and the run behaves exactly as before.
+    """
+    peers = [entity for entity in (resolved_entities.get(sid) for sid in source_ids) if entity is not None]
+    if not peers:
+        return {}
+    try:
+        from telethon.tl.functions.messages import GetPeerDialogsRequest
+        from telethon.utils import get_peer_id
+    except Exception:  # pragma: no cover - telethon always ships these
+        return {}
+    try:
+        result = await _resolve_awaitable(client(GetPeerDialogsRequest(peers=peers)))
+    except Exception:
+        return {}
+
+    latest: dict[int, int] = {}
+    for dialog in getattr(result, "dialogs", None) or []:
+        peer = getattr(dialog, "peer", None)
+        top = int(getattr(dialog, "top_message", 0) or 0)
+        if peer is None or top <= 0:
+            continue
+        try:
+            latest[int(get_peer_id(peer))] = top
+        except Exception:
+            continue
+    return latest
 
 
 async def _fetch_recent_messages(
@@ -1961,6 +2171,269 @@ async def _deliver_group(
     return copied, skipped, handled
 
 
+# --- copy batching -------------------------------------------------------------
+# Telegram's own "copy" action is `messages.forwardMessages` with `drop_author`,
+# which accepts up to 100 message IDs per call. The mobile app uses exactly this
+# call when you select a few hundred messages; it just hides the batching. The
+# per-message path below (download + re-upload via send_file/send_message) costs
+# one API call per message, so a 500-message chunk needs 500 calls and hits
+# FloodWait far sooner. This queue emits one call per 100 messages instead.
+COPY_BATCH_SIZE_DEFAULT = 100
+# messages.forwardMessages rejects more than 100 IDs in one request.
+COPY_BATCH_SIZE_CEILING = 100
+
+
+def _copy_batch_size() -> int:
+    """How many IDs to copy per API call (1 disables batching)."""
+    raw = (os.getenv("COPY_BATCH_SIZE") or "").strip()
+    if not raw:
+        return COPY_BATCH_SIZE_DEFAULT
+    try:
+        value = int(raw)
+    except ValueError:
+        return COPY_BATCH_SIZE_DEFAULT
+    return max(1, min(value, COPY_BATCH_SIZE_CEILING))
+
+
+def _copy_batch_pause_seconds() -> float:
+    """Pause between two copy calls, the way the app paces a bulk forward."""
+    raw = (os.getenv("COPY_BATCH_PAUSE_SECONDS") or "").strip()
+    if not raw:
+        return 1.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return 1.0
+    return max(0.0, min(value, 10.0))
+
+
+def _run_cadence_seconds() -> int:
+    """Seconds between scheduled starts (0 = not in cadence mode).
+
+    With an external cron hitting this function every N seconds, a run must finish
+    before the next tick or two runtimes connect with the same session, which can
+    invalidate the auth key. The budget is clamped to `cadence - 5` so that cannot
+    happen, and auto-continue is disabled (chaining would create the same overlap).
+    """
+    raw = (os.getenv("RUN_CADENCE_SECONDS") or "").strip()
+    if not raw:
+        return 0
+    try:
+        value = int(raw)
+    except ValueError:
+        return 0
+    return max(0, min(value, 3600))
+
+
+def _flood_sleep_max_seconds() -> int:
+    """Longest FLOOD_WAIT the run rides out instead of halting (0 = never)."""
+    raw = (os.getenv("FLOOD_SLEEP_MAX_SECONDS") or "").strip()
+    if not raw:
+        return 0
+    try:
+        value = int(raw)
+    except ValueError:
+        return 0
+    return max(0, min(value, 120))
+
+
+def _flood_retry_attempts() -> int:
+    """How many times one chunk may be retried after a short FLOOD_WAIT."""
+    raw = (os.getenv("FLOOD_RETRY_ATTEMPTS") or "").strip()
+    if not raw:
+        return 2
+    try:
+        value = int(raw)
+    except ValueError:
+        return 2
+    return max(0, min(value, 5))
+
+
+def _batch_copy_eligible(message: Any) -> bool:
+    """True when a message can be copied in a batch with no per-message work.
+
+    Excluded:
+    - album members (grouped posts must stay grouped, see `_group_message_ids`)
+    - GIFs and ad/copyright messages (hard skips)
+    - anything whose text the sanitizer would rewrite (those must be re-sent so
+      the cleaned text is what lands in the destination)
+    """
+    if message is None:
+        return False
+    if int(getattr(message, "id", 0)) <= 0:
+        return False
+    if getattr(message, "grouped_id", None) is not None:
+        return False
+    if _is_gif_message(message):
+        return False
+    text = getattr(message, "message", None) or ""
+    if _should_skip_message_text(text.strip()):
+        return False
+    if _sanitize_message_text(text) != text:
+        return False
+    return True
+
+
+class _CopyBatchQueue:
+    """Buffers consecutive batch-eligible IDs and copies them 100 at a time.
+
+    `flush()` never raises `FloodHalt`; it returns the halt as its fourth value
+    so the caller can raise it inside its existing flood-wait handler (which is
+    what saves state and returns the run result).
+    """
+
+    def __init__(
+        self,
+        client: Any,
+        destination_channel_id: int,
+        source_id: int,
+        source_entity_kwargs: dict[str, Any] | None,
+    ) -> None:
+        self._client = client
+        self._destination_channel_id = destination_channel_id
+        self._source_id = source_id
+        self._source_entity_kwargs = dict(source_entity_kwargs or {})
+        self._size = _copy_batch_size()
+        self._pending: list[int] = []
+
+    @property
+    def enabled(self) -> bool:
+        return self._size > 1 and _is_copy_mode()
+
+    def wants(self, by_id: dict[int, Any], message_ids: list[int], is_album: bool) -> bool:
+        if not self.enabled or is_album or not message_ids:
+            return False
+        # A client without `forward_messages` (or a stubbed one) must stay on the
+        # established per-message copy path.
+        if not callable(getattr(self._client, "forward_messages", None)):
+            return False
+        return all(_batch_copy_eligible(by_id.get(int(mid))) for mid in message_ids)
+
+    async def add(self, message_ids: list[int]) -> tuple[int, int, set[int], Any]:
+        self._pending.extend(int(mid) for mid in message_ids)
+        if len(self._pending) < self._size:
+            return 0, 0, set(), None
+        return await self.flush()
+
+    async def flush(self) -> tuple[int, int, set[int], Any]:
+        if not self._pending:
+            return 0, 0, set(), None
+        pending = self._pending
+        self._pending = []
+        return await _deliver_copy_batch(
+            client=self._client,
+            destination_channel_id=self._destination_channel_id,
+            source_id=self._source_id,
+            message_ids=pending,
+            source_entity_kwargs=self._source_entity_kwargs,
+        )
+
+
+async def _deliver_copy_batch(
+    client: Any,
+    destination_channel_id: int,
+    source_id: int,
+    message_ids: list[int],
+    source_entity_kwargs: dict[str, Any] | None = None,
+) -> tuple[int, int, set[int], Any]:
+    """Copy IDs with one API call per <=100, falling back per chunk on failure.
+
+    Returns `(copied, skipped, handled_ids, halt)`. `halt` is a `FloodHalt` (or
+    None) and is not raised here on purpose: the caller raises it where its own
+    flood-wait handler lives.
+    """
+    from telethon.errors.rpcerrorlist import FloodWaitError
+
+    _guard_write_target(destination_channel_id)
+    ordered = [int(mid) for mid in message_ids]
+    size = _copy_batch_size()
+    source_entity_kwargs = dict(source_entity_kwargs or {})
+    copied = 0
+    skipped = 0
+    handled: set[int] = set()
+    halt: Any = None
+
+    pause_seconds = _copy_batch_pause_seconds()
+    flood_ceiling = _flood_sleep_max_seconds()
+    flood_attempts = _flood_retry_attempts()
+
+    for index, start in enumerate(range(0, len(ordered), size)):
+        chunk = ordered[start : start + size]
+        # Pace the calls: a bulk forward in the app is sent as a steady stream of
+        # chunks, not a burst, and that is what keeps FLOOD_WAIT away.
+        if index > 0 and pause_seconds:
+            await asyncio.sleep(pause_seconds)
+
+        attempt = 0
+        while True:
+            try:
+                if len(chunk) == 1:
+                    chunk_copied, chunk_skipped, chunk_ids = await _forward_with_fallback(
+                        client=client,
+                        destination_channel_id=destination_channel_id,
+                        source_id=source_id,
+                        message_ids=chunk,
+                        as_album=False,
+                        **source_entity_kwargs,
+                    )
+                else:
+                    from_peer = source_entity_kwargs.get("source_entity")
+                    if from_peer is None:
+                        from_peer = source_id
+                    await client.forward_messages(
+                        entity=destination_channel_id,
+                        messages=chunk,
+                        from_peer=from_peer,
+                        drop_author=True,
+                    )
+                    chunk_copied, chunk_skipped, chunk_ids = len(chunk), 0, set(chunk)
+                break
+            except FloodWaitError as exc:
+                waited = int(getattr(exc, "seconds", 0) or 0)
+                # Short flood waits are ridden out (the app does the same); long
+                # ones still halt the run so the account is not hammered.
+                if attempt < flood_attempts and 0 < waited <= flood_ceiling:
+                    attempt += 1
+                    await asyncio.sleep(waited)
+                    continue
+                halt = FloodHalt(
+                    seconds=waited,
+                    processed_ids=tuple(sorted(handled)),
+                    copied=copied,
+                    skipped=skipped,
+                )
+                break
+            except FloodHalt as exc:
+                # Raised deeper in the fallback path: keep its counts and stop here
+                # so the caller can raise it inside its own flood-wait handler.
+                halt = FloodHalt(
+                    seconds=int(exc.seconds),
+                    processed_ids=tuple(sorted(handled | {int(mid) for mid in exc.processed_ids})),
+                    copied=copied + int(exc.copied),
+                    skipped=skipped + int(exc.skipped),
+                )
+                break
+            except Exception:
+                # Forward-restricted source, invalid IDs, or a client without
+                # forward_messages (tests/older runtimes): degrade to the established
+                # per-message copy path for this chunk only.
+                chunk_copied, chunk_skipped, chunk_ids = await _repost_messages_without_forward(
+                    client=client,
+                    destination_channel_id=destination_channel_id,
+                    source_id=source_id,
+                    message_ids=chunk,
+                    **source_entity_kwargs,
+                )
+                break
+        if halt is not None:
+            break
+        copied += int(chunk_copied)
+        skipped += int(chunk_skipped)
+        handled.update(int(mid) for mid in chunk_ids)
+
+    return copied, skipped, handled, halt
+
+
 async def _run_date_phase(
     client: Any,
     settings: AppwriteSettings,
@@ -2086,12 +2559,44 @@ async def _run_date_phase(
             handled: set[int] = set()
             copied = 0
             skipped = 0
+            by_id = {int(getattr(msg, "id", 0)): msg for msg in messages}
+            copy_batch = _CopyBatchQueue(
+                client, settings.destination_channel_id, source_id, source_entity_kwargs
+            )
 
             for _is_album, group_ids in _group_message_ids(messages):
                 if _deadline_reached(deadline_monotonic):
                     deadline_hit = True
                     break
                 try:
+                    if copy_batch.wants(by_id, group_ids, is_album=_is_album):
+                        (
+                            batch_copied,
+                            batch_skipped,
+                            batch_ids,
+                            batch_halt,
+                        ) = await copy_batch.add(group_ids)
+                        copied += batch_copied
+                        skipped += batch_skipped
+                        if batch_ids:
+                            ordered = sorted(batch_ids)
+                            handled.update(ordered)
+                            recent_ids.extend(ordered)
+                            recent_set.update(ordered)
+                        if batch_halt is not None:
+                            raise batch_halt
+                        continue
+                    # Flush buffered IDs first so delivery order is preserved.
+                    batch_copied, batch_skipped, batch_ids, batch_halt = await copy_batch.flush()
+                    copied += batch_copied
+                    skipped += batch_skipped
+                    if batch_ids:
+                        ordered = sorted(batch_ids)
+                        handled.update(ordered)
+                        recent_ids.extend(ordered)
+                        recent_set.update(ordered)
+                    if batch_halt is not None:
+                        raise batch_halt
                     copied_count, skipped_count, processed_ids = await _deliver_group(
                         client=client,
                         destination_channel_id=settings.destination_channel_id,
@@ -2129,6 +2634,22 @@ async def _run_date_phase(
                 copied += copied_count
                 skipped += skipped_count
                 handled.update(processed_ids)
+
+            # Copy anything still buffered before the day cursor advances.
+            try:
+                batch_copied, batch_skipped, batch_ids, batch_halt = await copy_batch.flush()
+                copied += batch_copied
+                skipped += batch_skipped
+                if batch_ids:
+                    ordered = sorted(batch_ids)
+                    handled.update(ordered)
+                    recent_ids.extend(ordered)
+                    recent_set.update(ordered)
+                if batch_halt is not None:
+                    raise batch_halt
+            except FloodHalt:
+                # Leave the rest of this chunk unhandled so the next run copies it.
+                deadline_hit = True
 
             scanned_total += len(messages)
             copied_total += copied
@@ -2312,6 +2833,10 @@ async def _run_full_copy_phase(
             handled: set[int] = set()
             chunk_copied = 0
             chunk_skipped = 0
+            by_id = {int(getattr(msg, "id", 0)): msg for msg in messages}
+            copy_batch = _CopyBatchQueue(
+                client, settings.destination_channel_id, source_id, source_entity_kwargs
+            )
 
             for _is_album, group_ids in _group_message_ids(messages):
                 if _deadline_reached(deadline_monotonic):
@@ -2330,6 +2855,34 @@ async def _run_full_copy_phase(
                 if not message_ids:
                     continue
                 try:
+                    if copy_batch.wants(by_id, message_ids, is_album=_is_album):
+                        (
+                            batch_copied,
+                            batch_skipped,
+                            batch_ids,
+                            batch_halt,
+                        ) = await copy_batch.add(message_ids)
+                        chunk_copied += batch_copied
+                        chunk_skipped += batch_skipped
+                        if batch_ids:
+                            ordered = sorted(batch_ids)
+                            handled.update(ordered)
+                            recent_ids.extend(ordered)
+                            recent_set.update(ordered)
+                        if batch_halt is not None:
+                            raise batch_halt
+                        continue
+                    # Flush buffered IDs first so delivery order is preserved.
+                    batch_copied, batch_skipped, batch_ids, batch_halt = await copy_batch.flush()
+                    chunk_copied += batch_copied
+                    chunk_skipped += batch_skipped
+                    if batch_ids:
+                        ordered = sorted(batch_ids)
+                        handled.update(ordered)
+                        recent_ids.extend(ordered)
+                        recent_set.update(ordered)
+                    if batch_halt is not None:
+                        raise batch_halt
                     copied_count, skipped_count, processed_ids = await _deliver_group(
                         client=client,
                         destination_channel_id=settings.destination_channel_id,
@@ -2357,6 +2910,22 @@ async def _run_full_copy_phase(
                 chunk_copied += copied_count
                 chunk_skipped += skipped_count
                 handled.update(processed_ids)
+
+            # Copy anything still buffered before the walk cursor advances.
+            try:
+                batch_copied, batch_skipped, batch_ids, batch_halt = await copy_batch.flush()
+                chunk_copied += batch_copied
+                chunk_skipped += batch_skipped
+                if batch_ids:
+                    ordered = sorted(batch_ids)
+                    handled.update(ordered)
+                    recent_ids.extend(ordered)
+                    recent_set.update(ordered)
+                if batch_halt is not None:
+                    raise batch_halt
+            except FloodHalt:
+                # Leave the rest of this chunk unhandled so the next run copies it.
+                deadline_hit = True
 
             source_scanned += len(messages)
             source_copied += chunk_copied
@@ -2509,6 +3078,9 @@ async def _run_backfill_phase(
         skipped = 0
         deadline_hit = False
         group_by_id = {int(getattr(msg, "id", 0)): msg for msg in messages}
+        copy_batch = _CopyBatchQueue(
+            client, settings.destination_channel_id, source_id, source_entity_kwargs
+        )
 
         for is_album, group_ids in _group_message_ids(messages):
             if _deadline_reached(deadline_monotonic):
@@ -2523,6 +3095,33 @@ async def _run_backfill_phase(
                 continue
 
             try:
+                if copy_batch.wants(group_by_id, message_ids, is_album=is_album):
+                    batch_copied, batch_skipped, batch_ids, batch_halt = await copy_batch.add(
+                        message_ids
+                    )
+                    copied += batch_copied
+                    skipped += batch_skipped
+                    if batch_ids:
+                        handled_ids.update(batch_ids)
+                        recent_ids.extend(sorted(batch_ids))
+                        recent_set.update(batch_ids)
+                        cursor_id = max(cursor_id, max(batch_ids))
+                    if batch_halt is not None:
+                        raise batch_halt
+                    continue
+                # Anything that cannot be batched has to keep its order relative
+                # to what is buffered, so flush first.
+                batch_copied, batch_skipped, batch_ids, batch_halt = await copy_batch.flush()
+                copied += batch_copied
+                skipped += batch_skipped
+                if batch_ids:
+                    handled_ids.update(batch_ids)
+                    recent_ids.extend(sorted(batch_ids))
+                    recent_set.update(batch_ids)
+                    cursor_id = max(cursor_id, max(batch_ids))
+                if batch_halt is not None:
+                    raise batch_halt
+
                 blocked_ad_ids = [
                     mid
                     for mid in message_ids
@@ -2633,6 +3232,30 @@ async def _run_backfill_phase(
                 )
                 raise
 
+        # Copy whatever is still buffered before the cursor advances past it.
+        try:
+            batch_copied, batch_skipped, batch_ids, batch_halt = await copy_batch.flush()
+            copied += batch_copied
+            skipped += batch_skipped
+            if batch_ids:
+                handled_ids.update(batch_ids)
+                recent_ids.extend(sorted(batch_ids))
+                recent_set.update(batch_ids)
+                cursor_id = max(cursor_id, max(batch_ids))
+            if batch_halt is not None:
+                raise batch_halt
+        except FloodHalt as batch_halt_exc:
+            copied += batch_halt_exc.copied
+            skipped += batch_halt_exc.skipped
+            if batch_halt_exc.processed_ids:
+                handled_ids.update(batch_halt_exc.processed_ids)
+                recent_ids.extend(sorted(batch_halt_exc.processed_ids))
+                recent_set.update(batch_halt_exc.processed_ids)
+                cursor_id = max(cursor_id, max(batch_halt_exc.processed_ids))
+            # Leave the rest of this chunk unhandled so the next run copies it.
+            deadline_hit = True
+            stats["flood_wait_seconds"] = int(batch_halt_exc.seconds)
+
         stats["copied"] += copied
         stats["skipped"] += skipped
 
@@ -2679,6 +3302,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
     filtered_links_total = 0
     fetched_total = 0
     sources_with_new_messages = 0
+    sources_unchanged_total = 0
     state, state_message_id = await _load_state(client)
     if "sources" not in state:
         state = {"sources": {}}
@@ -2701,6 +3325,12 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
     use_cursor_gate = _is_cursor_gate_enabled()
     force_full_copy = _force_full_lookback_copy()
     use_snapshot_recovery = _is_snapshot_recovery_enabled()
+    # One cheap call that tells us which sources actually have new posts.
+    latest_ids_by_source = (
+        await _latest_message_ids(client, settings.source_channel_ids, resolved_source_entities)
+        if _peer_dialogs_prescan_enabled() and not settings.copy_all and not settings.copy_date
+        else {}
+    )
     run_window_ids_by_source: dict[str, list[int]] = {str(source_id): [] for source_id in settings.source_channel_ids}
     recent_snapshot_ids_by_source = (
         await _load_recent_run_snapshot_ids(client=client, lookback_minutes=settings.lookback_minutes)
@@ -2860,6 +3490,23 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
             recent_set = set(recent_ids)
             cursor_id = last_seen_id
             source_state_dirty = False
+            # Fast path: the prescan says this source has nothing beyond the cursor,
+            # and no snapshot ID needs recovery, so skip the history fetch entirely.
+            latest_id = int(latest_ids_by_source.get(source_id, 0) or 0)
+            snapshot_pending = any(
+                isinstance(mid, int) and mid > last_seen_id
+                for mid in recent_snapshot_ids_by_source.get(key, set())
+            )
+            if (
+                latest_id
+                and last_seen_id
+                and latest_id <= last_seen_id
+                and not force_full_copy
+                and not snapshot_pending
+            ):
+                sources_unchanged_total += 1
+                source_stats["status"] = "unchanged"
+                continue
             # Fetch recent messages by traversing backward until lookback cutoff.
             messages = await _fetch_recent_messages(
                 client=client,
@@ -2893,6 +3540,9 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                     dedup_by_id[mid] = msg
             messages = sorted(dedup_by_id.values(), key=lambda m: int(getattr(m, "id", 0)))
             max_fetched_id = max((int(getattr(msg, "id", 0)) for msg in messages), default=0)
+            copy_batch = _CopyBatchQueue(
+                client, settings.destination_channel_id, source_id, source_entity_kwargs
+            )
             # Self-heal: if cursor is ahead of all fetched IDs, fall back to recent-set dedupe for this run.
             cursor_gate_disabled = max_fetched_id > 0 and last_seen_id > max_fetched_id
             run_window_ids_by_source[key] = [int(getattr(msg, "id", 0)) for msg in messages if int(getattr(msg, "id", 0)) > 0]
@@ -2953,6 +3603,36 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                     message_ids = [mid for mid in message_ids if mid not in set(blocked_ids)]
                     if not message_ids:
                         continue
+
+                if copy_batch.wants(group_by_id, message_ids, is_album=is_album):
+                    batch_copied, batch_skipped, batch_ids, batch_halt = await copy_batch.add(
+                        message_ids
+                    )
+                    copied_total += batch_copied
+                    skipped_invalid_total += batch_skipped
+                    skipped_invalid_runtime_total += batch_skipped
+                    if batch_ids:
+                        recent_ids.extend(sorted(batch_ids))
+                        recent_set.update(batch_ids)
+                        cursor_id = max(cursor_id, max(batch_ids))
+                        source_state_dirty = True
+                    if batch_halt is not None:
+                        run_deadline_hit = True
+                        break
+                    continue
+                # Anything that cannot be batched must not overtake buffered IDs.
+                batch_copied, batch_skipped, batch_ids, batch_halt = await copy_batch.flush()
+                copied_total += batch_copied
+                skipped_invalid_total += batch_skipped
+                skipped_invalid_runtime_total += batch_skipped
+                if batch_ids:
+                    recent_ids.extend(sorted(batch_ids))
+                    recent_set.update(batch_ids)
+                    cursor_id = max(cursor_id, max(batch_ids))
+                    source_state_dirty = True
+                if batch_halt is not None:
+                    run_deadline_hit = True
+                    break
 
                 if is_album:
                     album_ids = tuple(message_ids)
@@ -3029,6 +3709,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                                     "filtered_links": filtered_links_total,
                                     "fetched": fetched_total,
                                     "sources_with_new_messages": sources_with_new_messages,
+                                    "sources_unchanged": sources_unchanged_total,
                                     "sources": len(settings.source_channel_ids),
                                     "flood_wait_seconds": int(halt.seconds),
                                     "halted": 1,
@@ -3110,6 +3791,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                                 "filtered_links": filtered_links_total,
                                 "fetched": fetched_total,
                                 "sources_with_new_messages": sources_with_new_messages,
+                                "sources_unchanged": sources_unchanged_total,
                                 "sources": len(settings.source_channel_ids),
                                 "flood_wait_seconds": int(halt.seconds),
                                 "halted": 1,
@@ -3186,6 +3868,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                         "filtered_links": filtered_links_total,
                         "fetched": fetched_total,
                         "sources_with_new_messages": sources_with_new_messages,
+                        "sources_unchanged": sources_unchanged_total,
                         "sources": len(settings.source_channel_ids),
                         "flood_wait_seconds": int(halt.seconds),
                         "halted": 1,
@@ -3196,6 +3879,19 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                         "source_run_stats": source_run_stats,
                         "updated_sources": sorted(set(updated_source_keys)),
                     }
+
+            # Copy anything still buffered before the cursor advances past it.
+            batch_copied, batch_skipped, batch_ids, batch_halt = await copy_batch.flush()
+            copied_total += batch_copied
+            skipped_invalid_total += batch_skipped
+            skipped_invalid_runtime_total += batch_skipped
+            if batch_ids:
+                recent_ids.extend(sorted(batch_ids))
+                recent_set.update(batch_ids)
+                cursor_id = max(cursor_id, max(batch_ids))
+                source_state_dirty = True
+            if batch_halt is not None:
+                run_deadline_hit = True
 
             if cursor_id > last_seen_id or source_state_dirty:
                 _set_source_state(state, key, cursor_id, recent_ids)
@@ -3376,6 +4072,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
         "filtered_links": filtered_links_total,
         "fetched": fetched_total,
         "sources_with_new_messages": sources_with_new_messages,
+        "sources_unchanged": sources_unchanged_total,
         "sources": len(settings.source_channel_ids),
         "partial": run_partial,
         "deadline_reached": run_partial,
@@ -3449,6 +4146,7 @@ async def _copy_single_with_optional_sanitize(
     message_id = int(getattr(message, "id", 0))
     if message_id <= 0:
         return 0, 1, 0, tuple()
+    _guard_write_target(destination_channel_id)
     if _is_gif_message(message):
         return 0, 1, 0, (message_id,)
 
@@ -3508,6 +4206,7 @@ async def _forward_with_fallback(
     from telethon.errors.rpcerrorlist import FloodWaitError
     from telethon.errors.rpcerrorlist import MessageIdInvalidError
 
+    _guard_write_target(destination_channel_id)
     if _is_copy_mode():
         # Own-name repost: the destination post carries no "Forwarded from" header.
         return await _repost_messages_without_forward(
@@ -3623,6 +4322,7 @@ async def _send_media_with_restriction_fallback(
     from telethon.errors.rpcerrorlist import ChatForwardsRestrictedError
     from telethon.errors.rpcerrorlist import MediaCaptionTooLongError
 
+    _guard_write_target(destination_channel_id)
     restricted_exc: Exception | None = None
 
     send_kwargs: dict[str, Any] = {
@@ -3675,6 +4375,7 @@ async def _repost_messages_without_forward(
     from telethon.errors.rpcerrorlist import ChatForwardsRestrictedError
     from telethon.errors.rpcerrorlist import FloodWaitError
 
+    _guard_write_target(destination_channel_id)
     fetched = await client.get_messages(source_entity if source_entity is not None else source_id, ids=message_ids)
     messages = list(fetched) if isinstance(fetched, (list, tuple)) else [fetched]
     by_id = {int(getattr(msg, "id", 0)): msg for msg in messages if getattr(msg, "id", None)}
@@ -3790,7 +4491,19 @@ async def _run_once(settings: AppwriteSettings) -> dict[str, Any]:
     try:
         if not await client.is_user_authorized():
             raise RuntimeError("SESSION_STRING is not authorized. Create a valid user session string first.")
-        return await _copy_source_messages(client=client, settings=settings)
+        destination_entity = await _verify_destination_peer(
+            client, settings.destination_channel_id, settings.source_channel_ids
+        )
+        result = await _copy_source_messages(client=client, settings=settings)
+        # Surface which chat actually receives copies: a wrong destination is
+        # what gets the account removed from channels, so every run states it.
+        result["destination_peer_id"] = _canonical_peer_id(destination_entity)
+        result["destination_title"] = str(
+            getattr(destination_entity, "title", None)
+            or getattr(destination_entity, "username", None)
+            or ""
+        )[:120]
+        return result
     finally:
         await client.disconnect()
 
@@ -3899,6 +4612,12 @@ def _maybe_continue_run(result: dict[str, Any], chain: int) -> tuple[bool, str, 
 
     Returns `(queued, execution_id, note)`.
     """
+    if _run_cadence_seconds():
+        return (
+            False,
+            "",
+            f"cadence mode RUN_CADENCE_SECONDS={_run_cadence_seconds()}: the external cron resumes",
+        )
     if not _auto_continue_enabled():
         return False, "", "AUTO_CONTINUE is off"
     if result.get("halted"):
@@ -3976,6 +4695,8 @@ def main(context: Any):
             f"continued={result.get('continued', 0)}, "
             f"next_execution_id={result.get('next_execution_id') or '-'}, "
             f"auto_continue_note={result.get('auto_continue_note')}, "
+            f"destination_peer_id={result.get('destination_peer_id')}, "
+            f"destination_title={result.get('destination_title') or '-'}, "
             f"state_message_id={result.get('state_message_id')}",
         )
         if result.get("db_log_last_error"):

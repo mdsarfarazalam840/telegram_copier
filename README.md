@@ -110,12 +110,53 @@ Two exits are not modelled as states because they are runtime interruptions, not
 - **Invalid session** (`AuthKeyDuplicatedError`) fails at connect and asks for a new `SESSION_STRING`.
 
 `completed` means *the function finished*, not *every message landed*. Use the run counters to judge
-delivery.
+delivery.---
+
+## Generating a session string
+
+To connect to Telegram and copy messages, you need a **Telethon `StringSession`**. This is a serialized session that grants full account access (like a password). **Never share it or reuse it across two runtimes.**
+
+### Step-by-step (without QR)
+
+```bash
+# 1. Create and activate a virtual environment
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\Activate.ps1
+
+# 2. Install requirements
+pip install -r requirements.txt
+
+# 3. Run the session string generator
+python generate_session_string.py
+```
+
+The script will prompt you for a code. **Telegram delivered it via: the Telegram app** (service message from the 'Telegram' chat, not SMS). Open Telegram on an already logged-in device and look for the message in the chat named 'Telegram'. Enter that code.
+
+### Alternative: QR code login (no code needed)
+
+If you're experiencing rate limiting on code requests (Telegram blocks further attempts for your number), use QR login instead:
+
+```bash
+python generate_session_string.py --qr
+```
+
+This will:
+1. Generate a QR code in your terminal
+2. Show instructions to scan it with Telegram: `Settings > Devices > Link Desktop Device, then point the camera here`
+3. Once scanned, the session is generated automatically — **no code entry required**
+
+### Important for both methods
+
+- Treat the `SESSION_STRING` as a password — it grants full account access
+- Keep it exclusive to this function runtime (Appwrite function variable)
+- Never reuse a session across two runtimes; Telegram will invalidate it with `AuthKeyDuplicatedError`
+- If you must rotate, generate a new one, set it in Appwrite variables, and redeploy
+- The account must have access to the source channels (can be a member, not necessarily admin)
+- QR login bypasses the code rate limit entirely; use this when `--sms`/code requests keep failing
 
 ---
 
 ## Repository layout
-
 ```text
 telegram_copier/
 ├── appwrite.json                     # Appwrite project + function definitions
@@ -132,6 +173,7 @@ telegram_copier/
 ```
 
 ---
+
 
 ## Quick start
 
@@ -367,6 +409,8 @@ that is the platform's hard limit.
 | Problem | Cause | Fix |
 | --- | --- | --- |
 | `AuthKeyDuplicatedError` | Telegram invalidated the session (used by two runtimes). | Generate a new `SESSION_STRING`, update the variable, redeploy, and keep the session exclusive to this function. |
+| Account being removed from channels when the copier runs | The account writes into source channels (no write-target invariant). | **Fixed**: The write-target invariant now locks the destination peer once per run. Every send is verified against the confirmed destination. The guard rejects any send that targets a source channel. **Your check**: confirm `DESTINATION_CHANNEL_ID` is not any source ID and has `Post messages` admin right, plus verify destination title in run logs (`destination_peer_id` / `destination_title`). |
+| Rate-limited phone number — can't receive login codes | Telegram blocked further code requests for this number (exhausted flash-call → SMS → app message channels). | **Use QR code login instead**: run `python generate_session_string.py --qr` to generate a session via QR code scan from the Telegram app, bypassing the code rate limit entirely. |
 | `Invalid query: Syntax error` | Legacy Appwrite query strings. | The function sends JSON queries first and falls back to legacy only if rejected. Upgrade Appwrite or keep the fallback. |
 | `row_unique_constraint_violation` on `state_key=global` | A failed list call left the saver without a row ID. | Fixed: the loader returns the real `$id` and the saver reuses the existing row. |
 | State message too long | Oversized payload. | Handled by compaction; lower `LOOKBACK_MINUTES` or `LIMIT_PER_SOURCE` if it recurs. |

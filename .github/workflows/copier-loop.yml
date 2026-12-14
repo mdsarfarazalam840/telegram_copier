@@ -1,0 +1,83 @@
+# Copy new posts from the source channels into the destination channel.
+#
+# Runs the copier INSIDE the runner (no Appwrite needed): one job stays alive and
+# polls internally, because GitHub bills whole minutes per job. 340 one-minute
+# jobs a day would cost ~8,600 minutes/month; four long jobs cost ~1,400 and give
+# the same near-real-time behaviour.
+#
+# BEFORE ENABLING THIS: stop the Appwrite function schedule. Two runtimes sharing
+# one SESSION_STRING can trigger AuthKeyDuplicatedError, which permanently
+# invalidates the session.
+#
+# Private repo budget (Free plan = 2,000 minutes/month, each job rounded up):
+#   this workflow   4 jobs/day x 350 min  = ~1,400 min/month   (fits)
+#   */15 cron       96 jobs/day x 2 min   = ~5,760 min/month   (over, billed)
+#   */5  cron      288 jobs/day x 1 min   = ~8,640 min/month   (over, billed)
+# Public repos: Actions minutes are free, so a 5-minute cron is affordable there.
+name: Copier loop
+
+on:
+  schedule:
+    # Every 6 hours. Each job then polls for 5h40m and exits before the 6h cap,
+    # so coverage is ~23.5h/day with a short hand-over gap that the next run's
+    # catch-up pass covers (nothing is lost, it arrives a bit later).
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      loop_seconds:
+        description: "How long to keep polling (seconds). 0 = single run."
+        required: false
+        default: "20400"
+
+# Never let two runs hold the same Telegram session at once.
+concurrency:
+  group: copier-session
+  cancel-in-progress: false
+
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Copy new posts
+        env:
+          # --- Telegram (repo secrets) ---
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          SESSION_STRING: ${{ secrets.SESSION_STRING }}
+          SOURCE_CHANNEL_IDS: ${{ secrets.SOURCE_CHANNEL_IDS }}
+          SOURCE_CHANNEL_USERNAMES: ${{ secrets.SOURCE_CHANNEL_USERNAMES }}
+          DESTINATION_CHANNEL_ID: ${{ secrets.DESTINATION_CHANNEL_ID }}
+          # --- behaviour ---
+          COPY_MODE: copy
+          LOOKBACK_MINUTES: "10"
+          LIMIT_PER_SOURCE: "200"
+          RUN_TIME_BUDGET_SECONDS: "50"
+          # Each loop iteration must finish well inside the interval.
+          RUN_CADENCE_SECONDS: "60"
+          AUTO_CONTINUE: "0"
+          # --- few API calls / few flood waits ---
+          PEER_DIALOGS_PRESCAN: "1"        # 1 call tells us which sources changed
+          COPY_BATCH_SIZE: "100"           # one copy call per 100 messages
+          COPY_BATCH_PAUSE_SECONDS: "1"    # pace between copy calls
+          FLOOD_SLEEP_MAX_SECONDS: "30"    # ride out short flood waits
+          FLOOD_RETRY_ATTEMPTS: "2"
+          # --- filters (same as the Appwrite function) ---
+          BLOCK_FOOTER_AD_MESSAGES: "1"
+          BLOCK_COPYRIGHT_MESSAGES: "1"
+          BLOCK_GENERIC_AD_WORD: "0"
+          ENABLE_CURSOR_GATE: "1"
+          # --- loop control ---
+          LOOP_INTERVAL_SECONDS: "60"
+          LOOP_MAX_SECONDS: ${{ github.event.inputs.loop_seconds || '20400' }}
+        run: python run_loop_local.py --loop
