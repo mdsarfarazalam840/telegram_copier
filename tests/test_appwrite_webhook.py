@@ -4189,3 +4189,81 @@ def test_state_checkpoint_throttled_still_saves_per_source(monkeypatch: pytest.M
     # the forced per-source checkpoint still lands, so a crash resumes correctly
     assert result["state_checkpoints"] == 2
     assert int(saves[-1]["-1002"]["last_id"]) == 21
+
+
+def test_crashed_run_resumes_from_last_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run that dies mid-source must save its cursor, and the next run must
+    fetch from that cursor instead of re-copying the whole window."""
+    module = load_module()
+    clear_env(monkeypatch)
+    monkeypatch.setenv("STATE_CHECKPOINT_SECONDS", "0")
+
+    persisted: dict = {"sources": {}}
+    fetches: list[int] = []
+    delivered: list[int] = []
+
+    async def fake_load_state(client):  # noqa: ANN001
+        return json.loads(json.dumps(persisted)), 1
+
+    async def fake_save_state(client, state, state_message_id):  # noqa: ANN001
+        persisted.clear()
+        persisted.update(json.loads(json.dumps(state)))
+        return 1, True
+
+    async def fake_prime(client, source_ids):  # noqa: ANN001
+        return {sid: f"peer{sid}" for sid in source_ids}, {}
+
+    async def fake_latest(client, source_ids, resolved):  # noqa: ANN001
+        return {}
+
+    async def fake_fetch(client, source_id, last_seen_id, cutoff_dt, **kwargs):  # noqa: ANN001, ANN003
+        fetches.append(last_seen_id)
+        from datetime import datetime, timezone
+
+        now = datetime.now(timezone.utc)
+        ids = [11, 12, 13, 14]
+        return [
+            SimpleNamespace(id=mid, message=f"m{mid}", grouped_id=None, date=now, media=None, gif=False)
+            for mid in ids
+            if mid > last_seen_id
+        ]
+
+    crashed = {"once": False}
+
+    async def failing_delivery(**kwargs):  # noqa: ANN003
+        mid = int(kwargs["message_ids"][0])
+        if mid == 13 and not crashed["once"]:
+            crashed["once"] = True
+            raise RuntimeError("simulated crash mid-source")
+        delivered.append(mid)
+        return 1, 0, (mid,)
+
+    monkeypatch.setattr(module, "_load_state", fake_load_state)
+    monkeypatch.setattr(module, "_save_state", fake_save_state)
+    monkeypatch.setattr(module, "_prime_source_entities", fake_prime)
+    monkeypatch.setattr(module, "_latest_message_ids", fake_latest)
+    monkeypatch.setattr(module, "_fetch_recent_messages", fake_fetch)
+    monkeypatch.setattr(module, "_forward_with_fallback", failing_delivery)
+    monkeypatch.setattr(module, "_load_recent_run_snapshot_ids", AsyncMock(return_value={}))
+    monkeypatch.setattr(module, "_save_run_window_ids", AsyncMock(return_value=[]))
+
+    settings = module.AppwriteSettings(
+        api_id=1,
+        api_hash="x",
+        session_string="y",
+        source_channel_ids=(-1001,),
+        destination_channel_id=-2002,
+        limit_per_source=50,
+        lookback_minutes=10,
+    )
+
+    # Run 1: copies 11 and 12, then blows up on 13.
+    asyncio.run(module._copy_source_messages(client=SimpleNamespace(), settings=settings))
+    assert delivered == [11, 12]
+    assert int(persisted["sources"]["-1001"]["last_id"]) == 12
+
+    # Run 2: resumes at the checkpoint instead of starting over.
+    asyncio.run(module._copy_source_messages(client=SimpleNamespace(), settings=settings))
+    assert fetches[-1] == 12, f"second run fetched from {fetches[-1]}, expected the saved cursor 12"
+    # 13 is retried (it never landed) and 14 follows; 11/12 are not sent again.
+    assert delivered == [11, 12, 13, 14]
