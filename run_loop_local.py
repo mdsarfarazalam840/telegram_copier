@@ -1,0 +1,151 @@
+"""Run the copier from a GitHub Actions runner (or any plain box) — no Appwrite.
+
+Why a loop instead of a 5-minute cron: GitHub bills a job in whole minutes, so
+340 one-minute jobs per day cost ~10x more than one job that stays alive and
+polls internally. A single job keeps its own schedule, so a 5h40m job at
+`LOOP_INTERVAL_SECONDS=60` gives near-real-time copying for ~1,400 minutes a
+month instead of ~8,600.
+
+State lives where it always lives: Telegram Saved Messages (`telegram_copier_state_v1`),
+so this runtime and the Appwrite function share the same checkpoint. **Never run
+both at the same time** — two runtimes on one session risk
+`AuthKeyDuplicatedError`, which kills the auth key permanently.
+
+Usage:
+    python run_loop_local.py                     # one run, then exit
+    python run_loop_local.py --loop               # poll until LOOP_MAX_SECONDS
+    python run_loop_local.py --loop --interval 60 --max-seconds 20400
+
+Exit code is 0 unless the run itself raised (so Actions shows red on real failures,
+not on a flood wait).
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+from typing import Any
+
+try:
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover - optional
+    load_dotenv = None
+
+ROOT = Path(__file__).resolve().parent
+CORE_PATH = ROOT / "appwrite" / "functions" / "webhook" / "src" / "main.py"
+
+
+def load_core() -> Any:
+    spec = importlib.util.spec_from_file_location("_telegram_copier_core", CORE_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _summary(result: dict[str, Any]) -> str:
+    keys = (
+        "copied",
+        "fetched",
+        "sources_unchanged",
+        "skipped_duplicate_recent",
+        "skipped_cursor_gate",
+        "skipped_blocked_ad",
+        "skipped_blocked_gif",
+        "source_errors_count",
+        "state_saved",
+        "halted",
+        "flood_wait_seconds",
+        "partial",
+    )
+    return " ".join(f"{key}={result.get(key)}" for key in keys if result.get(key) is not None)
+
+
+def main() -> int:
+    if load_dotenv is not None:
+        load_dotenv()
+
+    parser = argparse.ArgumentParser(description="Run the copier once, or in a polling loop.")
+    parser.add_argument("--loop", action="store_true", help="keep running until --max-seconds")
+    parser.add_argument(
+        "--interval",
+        type=int,
+        default=_env_int("LOOP_INTERVAL_SECONDS", 60),
+        help="seconds between run starts (default 60)",
+    )
+    parser.add_argument(
+        "--max-seconds",
+        type=int,
+        default=_env_int("LOOP_MAX_SECONDS", 20400),
+        help="stop after this many seconds (default 20400 = 5h40m, under the 6h job cap)",
+    )
+    args = parser.parse_args()
+
+    core = load_core()
+    try:
+        settings = core._load_settings_from_env()
+    except Exception as exc:  # noqa: BLE001
+        print(f"CONFIG ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+
+    print(
+        f"copier loop: sources={len(settings.source_channel_ids)} "
+        f"dest={settings.destination_channel_id} loop={args.loop} "
+        f"interval={args.interval}s max={args.max_seconds}s "
+        f"budget={settings.backfill_time_budget_seconds}s",
+        flush=True,
+    )
+
+    deadline = time.monotonic() + max(0, args.max_seconds)
+    runs = 0
+    hard_failures = 0
+
+    while True:
+        started = time.monotonic()
+        runs += 1
+        try:
+            result = core._run_once_sync(settings)
+            print(f"[run {runs}] {_summary(result)}", flush=True)
+            if result.get("halted"):
+                wait = int(result.get("flood_wait_seconds") or 0)
+                if wait:
+                    print(f"[run {runs}] flood wait {wait}s - sleeping it off", flush=True)
+                    time.sleep(min(wait, 300))
+        except Exception as exc:  # noqa: BLE001 - keep the loop alive like the service does
+            hard_failures += 1
+            print(f"[run {runs}] FAILED {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            print(traceback.format_exc(), file=sys.stderr, flush=True)
+
+        if not args.loop:
+            break
+        # Interval counts from the start of this run, the way a cron grid does.
+        remaining = (deadline - time.monotonic())
+        if remaining <= 0:
+            print("loop budget reached, exiting cleanly", flush=True)
+            break
+        sleep_for = min(max(0, args.interval - (time.monotonic() - started)), remaining)
+        if sleep_for:
+            time.sleep(sleep_for)
+
+    print(f"done: runs={runs} failures={hard_failures}", flush=True)
+    return 1 if hard_failures and hard_failures >= runs else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

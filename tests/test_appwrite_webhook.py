@@ -3416,3 +3416,625 @@ def test_request_chain_depth_reads_trigger_body() -> None:
     assert module._request_chain_depth(SimpleNamespace(req=SimpleNamespace(body="not json"))) == 0
     assert module._request_chain_depth(SimpleNamespace(req=None)) == 0
 
+
+
+class FakeDestinationClient:
+    """Minimal client for destination verification / write-target tests."""
+
+    def __init__(self, destination, source_inputs):
+        self.destination = destination
+        self.source_inputs = source_inputs
+        self.forward_calls = []
+        self.sent_messages = []
+
+    async def get_entity(self, peer):  # noqa: ANN001
+        return self.destination
+
+    async def get_input_entity(self, peer):  # noqa: ANN001
+        return self.source_inputs[int(peer)]
+
+    async def forward_messages(self, **kwargs):  # noqa: ANN003
+        self.forward_calls.append(kwargs)
+        return []
+
+    async def send_message(self, **kwargs):  # noqa: ANN003
+        self.sent_messages.append(kwargs)
+        return FakeSentMessage(1)
+
+
+def _destination_channel(channel_id: int = 1234567890):
+    from telethon.tl import types
+
+    return types.Channel(
+        id=channel_id,
+        title="Destination",
+        photo=types.ChatPhotoEmpty(),
+        date=datetime.now(timezone.utc),
+        broadcast=True,
+        creator=True,
+    )
+
+
+def test_verify_destination_peer_rejects_destination_that_is_a_source() -> None:
+    from telethon.tl import types
+
+    module = load_module()
+    client = FakeDestinationClient(
+        _destination_channel(),
+        # Same chat, different id form: the raw integers differ, the peer does not.
+        {-1009999999999: types.InputPeerChannel(1234567890, 55)},
+    )
+
+    with pytest.raises(ValueError, match="same Telegram chat"):
+        asyncio.run(module._verify_destination_peer(client, -1001234567890, (-1009999999999,)))
+
+
+def test_verify_destination_peer_locks_the_only_write_target() -> None:
+    from telethon.tl import types
+
+    module = load_module()
+    client = FakeDestinationClient(
+        _destination_channel(),
+        {-1009999999999: types.InputPeerChannel(9999999999, 55)},
+    )
+
+    asyncio.run(module._verify_destination_peer(client, -1001234567890, (-1009999999999,)))
+
+    assert module._EXPECTED_WRITE_PEER_ID == -1001234567890
+    module._guard_write_target(-1001234567890)  # destination: allowed
+    with pytest.raises(RuntimeError, match="Refusing to send"):
+        module._guard_write_target(-1009999999999)  # source channel: refused
+
+
+def test_forward_refuses_to_write_into_a_source_channel() -> None:
+    from telethon.tl import types
+
+    module = load_module()
+    module._remember_write_target(types.InputPeerChannel(1234567890, 55))
+    client = FakeDestinationClient(_destination_channel(), {})
+
+    with pytest.raises(RuntimeError, match="Refusing to send"):
+        asyncio.run(
+            module._forward_with_fallback(
+                client=client,
+                destination_channel_id=-1009999999999,
+                source_id=-1009999999999,
+                message_ids=[7],
+                as_album=False,
+            )
+        )
+
+    assert client.forward_calls == []
+
+
+# --- copy batching (messages.forwardMessages + drop_author, <=100 IDs) --------
+
+
+def test_copy_batch_size_defaults_and_clamps(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    monkeypatch.delenv("COPY_BATCH_SIZE", raising=False)
+    assert module._copy_batch_size() == 100
+    for raw, expected in (("0", 1), ("1", 1), ("50", 50), ("250", 100), ("abc", 100), ("", 100)):
+        monkeypatch.setenv("COPY_BATCH_SIZE", raw)
+        assert module._copy_batch_size() == expected
+
+
+def test_batch_copy_eligible_excludes_albums_gifs_ads_and_sanitized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module()
+    monkeypatch.delenv("COPY_MODE", raising=False)
+    monkeypatch.setenv("BLOCK_GENERIC_AD_WORD", "0")
+    monkeypatch.setenv("STRIP_T_LINKS", "1")
+
+    clean = SimpleNamespace(id=1, message="hello", media=None, gif=False, grouped_id=None)
+    album = SimpleNamespace(id=2, message="hello", media=None, gif=False, grouped_id=77)
+    ad = SimpleNamespace(id=3, message="#ad buy now", media=None, gif=False, grouped_id=None)
+    needs_sanitize = SimpleNamespace(
+        id=4, message="join https://t.me/somechannel", media=None, gif=False, grouped_id=None
+    )
+
+    assert module._batch_copy_eligible(clean) is True
+    assert module._batch_copy_eligible(album) is False
+    assert module._batch_copy_eligible(ad) is False
+    assert module._batch_copy_eligible(needs_sanitize) is False
+    assert module._batch_copy_eligible(None) is False
+
+
+def test_deliver_copy_batch_uses_one_call_per_100_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    monkeypatch.delenv("COPY_BATCH_SIZE", raising=False)
+    monkeypatch.delenv("COPY_MODE", raising=False)
+    monkeypatch.setenv("COPY_BATCH_PAUSE_SECONDS", "0")
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        async def forward_messages(self, **kwargs):  # noqa: ANN003
+            self.calls.append(dict(kwargs))
+            return []
+
+    client = FakeClient()
+    ids = list(range(1, 251))
+    copied, skipped, handled, halt = asyncio.run(
+        module._deliver_copy_batch(
+            client=client,
+            destination_channel_id=-2002,
+            source_id=-1001,
+            message_ids=ids,
+        )
+    )
+
+    assert [len(call["messages"]) for call in client.calls] == [100, 100, 50]
+    assert client.calls[0]["drop_author"] is True
+    assert client.calls[0]["from_peer"] == -1001
+    assert client.calls[0]["entity"] == -2002
+    assert (copied, skipped, halt) == (250, 0, None)
+    assert handled == set(ids)
+
+
+def test_deliver_copy_batch_falls_back_per_message_when_forwards_restricted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module()
+    monkeypatch.delenv("COPY_BATCH_SIZE", raising=False)
+    monkeypatch.delenv("COPY_MODE", raising=False)
+    monkeypatch.setenv("COPY_BATCH_PAUSE_SECONDS", "0")
+
+    restricted = _forwards_restricted_error()
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.forward_calls = 0
+            self.sent: list[int] = []
+
+        async def forward_messages(self, **kwargs):  # noqa: ANN003
+            self.forward_calls += 1
+            raise restricted
+
+        async def get_messages(self, source_id, ids):  # noqa: ANN001
+            return [
+                SimpleNamespace(
+                    id=mid, message=f"text{mid}", entities=None, media=None, gif=False
+                )
+                for mid in ids
+            ]
+
+        async def send_message(self, **kwargs):  # noqa: ANN003
+            self.sent.append(kwargs["message"])
+            return FakeSentMessage(1000)
+
+    client = FakeClient()
+    copied, skipped, handled, halt = asyncio.run(
+        module._deliver_copy_batch(
+            client=client,
+            destination_channel_id=-2002,
+            source_id=-1001,
+            message_ids=[1, 2, 3],
+        )
+    )
+
+    assert client.forward_calls == 1
+    assert client.sent == ["text1", "text2", "text3"]
+    assert (copied, skipped, halt) == (3, 0, None)
+    assert handled == {1, 2, 3}
+
+
+def test_copy_batch_queue_disabled_for_clients_without_forward_support(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module()
+    monkeypatch.delenv("COPY_BATCH_SIZE", raising=False)
+    monkeypatch.delenv("COPY_MODE", raising=False)
+
+    queue = module._CopyBatchQueue(SimpleNamespace(), -2002, -1001, {})
+    clean = SimpleNamespace(id=1, message="hello", media=None, gif=False, grouped_id=None)
+    assert queue.wants({1: clean}, [1], is_album=False) is False
+
+
+def test_copy_batch_queue_respects_copy_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    monkeypatch.setenv("COPY_MODE", "forward")
+
+    class FakeClient:
+        async def forward_messages(self, **kwargs):  # noqa: ANN003
+            return []
+
+    clean = SimpleNamespace(id=1, message="hello", media=None, gif=False, grouped_id=None)
+    queue = module._CopyBatchQueue(FakeClient(), -2002, -1001, {})
+    assert queue.wants({1: clean}, [1], is_album=False) is False
+
+
+def test_date_phase_batches_clean_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime, timezone
+
+    module = load_module()
+    monkeypatch.delenv("COPY_BATCH_SIZE", raising=False)
+    monkeypatch.delenv("COPY_MODE", raising=False)
+
+    now = datetime.now(timezone.utc)
+
+    async def fake_fetch_date_chunk(  # noqa: ANN001
+        client, source_id, start_dt, end_dt, max_id, chunk_size, source_entity=None
+    ):
+        return (
+            [
+                SimpleNamespace(
+                    id=100 + i,
+                    message=f"t{i}",
+                    grouped_id=None,
+                    date=now,
+                    media=None,
+                    gif=False,
+                    entities=None,
+                )
+                for i in range(250)
+            ],
+            True,
+        )
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.calls: list[list[int]] = []
+
+        async def forward_messages(self, **kwargs):  # noqa: ANN003
+            self.calls.append(list(kwargs["messages"]))
+            return []
+
+    monkeypatch.setattr(module, "_fetch_date_chunk", fake_fetch_date_chunk)
+
+    start = datetime(2026, 11, 8, tzinfo=timezone.utc)
+    settings = module.AppwriteSettings(
+        api_id=1,
+        api_hash="x",
+        session_string="y",
+        source_channel_ids=(-1001,),
+        destination_channel_id=-2002,
+        limit_per_source=50,
+        lookback_minutes=60,
+        backfill_chunk_size=250,
+        copy_date="2026-11-08",
+        copy_date_start_ms=int(start.timestamp() * 1000),
+        copy_date_end_ms=int((start.timestamp() + 86400) * 1000),
+    )
+
+    client = FakeClient()
+    stats = asyncio.run(
+        module._run_date_phase(
+            client=client,
+            settings=settings,
+            state={"sources": {}},
+            resolved_source_entities={},
+            entity_errors={},
+            deadline_monotonic=module._run_deadline_monotonic(120),
+        )
+    )
+
+    assert [len(call) for call in client.calls] == [100, 100, 50]
+    assert stats["copied"] == 250
+    assert stats["errors"] == {}
+
+
+# --- copy pacing + flood-wait riding (chunk like the app, no API limit) ------
+
+
+def test_copy_batch_pauses_between_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    monkeypatch.delenv("COPY_MODE", raising=False)
+    monkeypatch.setenv("COPY_BATCH_PAUSE_SECONDS", "0.5")
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds):  # noqa: ANN001
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(module.asyncio, "sleep", fake_sleep)
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def forward_messages(self, **kwargs):  # noqa: ANN003
+            self.calls += 1
+            return []
+
+    client = FakeClient()
+    copied, skipped, handled, halt = asyncio.run(
+        module._deliver_copy_batch(
+            client=client,
+            destination_channel_id=-2002,
+            source_id=-1001,
+            message_ids=list(range(1, 251)),
+        )
+    )
+
+    assert client.calls == 3
+    # one pause between call 1->2 and 2->3, none after the last
+    assert sleeps == [0.5, 0.5]
+    assert (copied, skipped, halt) == (250, 0, None)
+
+
+def test_copy_batch_rides_out_short_flood_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    from telethon.errors.rpcerrorlist import FloodWaitError
+
+    module = load_module()
+    monkeypatch.delenv("COPY_MODE", raising=False)
+    monkeypatch.setenv("COPY_BATCH_PAUSE_SECONDS", "0")
+    monkeypatch.setenv("FLOOD_SLEEP_MAX_SECONDS", "10")
+    monkeypatch.setenv("FLOOD_RETRY_ATTEMPTS", "2")
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds):  # noqa: ANN001
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(module.asyncio, "sleep", fake_sleep)
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def forward_messages(self, **kwargs):  # noqa: ANN003
+            self.calls += 1
+            if self.calls == 1:
+                raise FloodWaitError(request=None, capture=3)
+            return []
+
+    client = FakeClient()
+    copied, skipped, handled, halt = asyncio.run(
+        module._deliver_copy_batch(
+            client=client,
+            destination_channel_id=-2002,
+            source_id=-1001,
+            message_ids=list(range(1, 101)),
+        )
+    )
+
+    assert client.calls == 2  # one flood, one successful retry
+    assert sleeps == [3]
+    assert (copied, skipped, halt) == (100, 0, None)
+
+
+def test_copy_batch_halts_when_flood_wait_exceeds_ceiling(monkeypatch: pytest.MonkeyPatch) -> None:
+    from telethon.errors.rpcerrorlist import FloodWaitError
+
+    module = load_module()
+    monkeypatch.delenv("COPY_MODE", raising=False)
+    monkeypatch.setenv("COPY_BATCH_PAUSE_SECONDS", "0")
+    monkeypatch.setenv("FLOOD_SLEEP_MAX_SECONDS", "5")
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds):  # noqa: ANN001
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(module.asyncio, "sleep", fake_sleep)
+
+    class FakeClient:
+        async def forward_messages(self, **kwargs):  # noqa: ANN003
+            raise FloodWaitError(request=None, capture=60)
+
+    copied, skipped, handled, halt = asyncio.run(
+        module._deliver_copy_batch(
+            client=FakeClient(),
+            destination_channel_id=-2002,
+            source_id=-1001,
+            message_ids=list(range(1, 101)),
+        )
+    )
+
+    assert sleeps == []  # a 60 s wait is not ridden out
+    assert halt is not None and halt.seconds == 60
+    assert (copied, skipped, handled) == (0, 0, set())
+
+
+def test_copy_batch_pause_and_flood_env_clamps(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    for raw, expected in (("", 1.0), ("0", 0.0), ("2.5", 2.5), ("99", 10.0), ("nope", 1.0)):
+        monkeypatch.setenv("COPY_BATCH_PAUSE_SECONDS", raw)
+        assert module._copy_batch_pause_seconds() == expected
+
+    for raw, expected in (("", 0), ("30", 30), ("999", 120), ("x", 0)):
+        monkeypatch.setenv("FLOOD_SLEEP_MAX_SECONDS", raw)
+        assert module._flood_sleep_max_seconds() == expected
+
+    for raw, expected in (("", 2), ("0", 0), ("3", 3), ("99", 5), ("x", 2)):
+        monkeypatch.setenv("FLOOD_RETRY_ATTEMPTS", raw)
+        assert module._flood_retry_attempts() == expected
+
+
+# --- 1-minute cadence mode (RUN_CADENCE_SECONDS) ------------------------------
+
+
+def test_run_cadence_clamps_budget_below_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    clear_env(monkeypatch)
+    monkeypatch.setenv("API_ID", "1")
+    monkeypatch.setenv("API_HASH", "x")
+    monkeypatch.setenv("SESSION_STRING", "y")
+    monkeypatch.setenv("SOURCE_CHANNEL_IDS", "-1001")
+    monkeypatch.setenv("DESTINATION_CHANNEL_ID", "-2002")
+    monkeypatch.setenv("RUN_TIME_BUDGET_SECONDS", "240")
+    monkeypatch.setenv("RUN_CADENCE_SECONDS", "60")
+
+    settings = module._load_settings_from_env()
+
+    assert settings.backfill_time_budget_seconds == 55
+
+
+def test_run_cadence_rejects_too_short_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    clear_env(monkeypatch)
+    monkeypatch.setenv("API_ID", "1")
+    monkeypatch.setenv("API_HASH", "x")
+    monkeypatch.setenv("SESSION_STRING", "y")
+    monkeypatch.setenv("SOURCE_CHANNEL_IDS", "-1001")
+    monkeypatch.setenv("DESTINATION_CHANNEL_ID", "-2002")
+    monkeypatch.setenv("RUN_CADENCE_SECONDS", "20")
+
+    with pytest.raises(ValueError, match="RUN_CADENCE_SECONDS"):
+        module._load_settings_from_env()
+
+
+def test_run_cadence_disables_auto_continue(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    monkeypatch.setenv("RUN_CADENCE_SECONDS", "60")
+    monkeypatch.setenv("AUTO_CONTINUE", "1")
+
+    queued, execution_id, note = module._maybe_continue_run({"partial": 1}, chain=0)
+
+    assert queued is False
+    assert execution_id == ""
+    assert "cadence mode" in note
+
+
+# --- API-call reduction: one getPeerDialogs prescan instead of N fetches ------
+
+
+def test_latest_message_ids_maps_peer_to_top_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    from telethon.tl.types import PeerChannel
+
+    module = load_module()
+
+    class FakeDialogs:
+        def __init__(self) -> None:
+            self.dialogs = [
+                SimpleNamespace(peer=PeerChannel(channel_id=111), top_message=500),
+                SimpleNamespace(peer=PeerChannel(channel_id=222), top_message=0),
+            ]
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.requests = 0
+
+        def __call__(self, request):  # noqa: ANN001
+            self.requests += 1
+            return FakeDialogs()
+
+    client = FakeClient()
+    latest = asyncio.run(
+        module._latest_message_ids(
+            client,
+            (-1000000000111, -1000000000222),
+            {-1000000000111: "peer111", -1000000000222: "peer222"},
+        )
+    )
+
+    assert client.requests == 1  # one call for every source
+    assert latest == {-1000000000111: 500}  # top_message=0 entries are ignored
+
+
+def test_latest_message_ids_returns_empty_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+
+    class FakeClient:
+        def __call__(self, request):  # noqa: ANN001
+            raise RuntimeError("boom")
+
+    latest = asyncio.run(
+        module._latest_message_ids(FakeClient(), (-1000000000111,), {-1000000000111: "peer"})
+    )
+
+    assert latest == {}
+
+
+def test_copy_source_messages_skips_sources_without_new_posts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module()
+    clear_env(monkeypatch)
+    monkeypatch.setenv("PEER_DIALOGS_PRESCAN", "1")
+    monkeypatch.delenv("FORCE_FULL_LOOKBACK_COPY", raising=False)
+
+    async def fake_load_state(client):  # noqa: ANN001
+        return {"sources": {"-1001": {"last_id": 100, "recent": [100]}}}, 1
+
+    async def fake_save_state(client, state, state_message_id):  # noqa: ANN001
+        return 1, True
+
+    async def fake_prime(client, source_ids):  # noqa: ANN001
+        return {-1001: "peer"}, {}
+
+    async def fake_latest(client, source_ids, resolved):  # noqa: ANN001
+        return {-1001: 100}  # nothing newer than the cursor
+
+    fetched = 0
+
+    async def fake_fetch(client, source_id, last_seen_id, cutoff_dt):  # noqa: ANN001
+        nonlocal fetched
+        fetched += 1
+        return []
+
+    monkeypatch.setattr(module, "_load_state", fake_load_state)
+    monkeypatch.setattr(module, "_save_state", fake_save_state)
+    monkeypatch.setattr(module, "_prime_source_entities", fake_prime)
+    monkeypatch.setattr(module, "_latest_message_ids", fake_latest)
+    monkeypatch.setattr(module, "_fetch_recent_messages", fake_fetch)
+    monkeypatch.setattr(module, "_load_recent_run_snapshot_ids", AsyncMock(return_value={}))
+    monkeypatch.setattr(module, "_save_run_window_ids", AsyncMock(return_value=[]))
+
+    settings = module.AppwriteSettings(
+        api_id=1,
+        api_hash="x",
+        session_string="y",
+        source_channel_ids=(-1001,),
+        destination_channel_id=-2002,
+        limit_per_source=50,
+        lookback_minutes=60,
+    )
+
+    result = asyncio.run(module._copy_source_messages(client=SimpleNamespace(), settings=settings))
+
+    assert fetched == 0  # history fetch skipped entirely
+    assert result["sources_unchanged"] == 1
+    assert result["fetched"] == 0
+
+
+def test_copy_source_messages_fetches_when_prescan_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module()
+    clear_env(monkeypatch)
+    monkeypatch.setenv("PEER_DIALOGS_PRESCAN", "0")
+
+    async def fake_load_state(client):  # noqa: ANN001
+        return {"sources": {"-1001": {"last_id": 100, "recent": []}}}, 1
+
+    async def fake_save_state(client, state, state_message_id):  # noqa: ANN001
+        return 1, True
+
+    async def fake_prime(client, source_ids):  # noqa: ANN001
+        return {-1001: "peer"}, {}
+
+    prescan_calls = 0
+
+    async def fake_latest(client, source_ids, resolved):  # noqa: ANN001
+        nonlocal prescan_calls
+        prescan_calls += 1
+        return {}
+
+    async def fake_fetch(client, source_id, last_seen_id, cutoff_dt):  # noqa: ANN001
+        return []
+
+    monkeypatch.setattr(module, "_load_state", fake_load_state)
+    monkeypatch.setattr(module, "_save_state", fake_save_state)
+    monkeypatch.setattr(module, "_prime_source_entities", fake_prime)
+    monkeypatch.setattr(module, "_latest_message_ids", fake_latest)
+    monkeypatch.setattr(module, "_fetch_recent_messages", fake_fetch)
+    monkeypatch.setattr(module, "_load_recent_run_snapshot_ids", AsyncMock(return_value={}))
+    monkeypatch.setattr(module, "_save_run_window_ids", AsyncMock(return_value=[]))
+
+    settings = module.AppwriteSettings(
+        api_id=1,
+        api_hash="x",
+        session_string="y",
+        source_channel_ids=(-1001,),
+        destination_channel_id=-2002,
+        limit_per_source=50,
+        lookback_minutes=60,
+    )
+
+    asyncio.run(module._copy_source_messages(client=SimpleNamespace(), settings=settings))
+
+    assert prescan_calls == 0

@@ -1,0 +1,1 @@
+"""Persistent Telethon userbot service for real-time copying (Option B)."""
