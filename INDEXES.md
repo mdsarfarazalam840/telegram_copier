@@ -35,7 +35,7 @@ ChatForwardsRestrictedError: You can't forward messages from a protected chat (c
 
 ```
 RuntimeError: HTTP 408 Request Timeout: {"message":"Database timed out. Try adjusting your queries or adding an index.","code":408,"type":"database_timeout","version":"2.7.2"}
-Source errors: {"-1002892627236": "ChatForwardsRestrictedError: You can't forward messages from a protected chat (caused by SendMediaRequest)"}
+Source errors: {"-100XXXXXXXXXX": "ChatForwardsRestrictedError: You can't forward messages from a protected chat (caused by SendMediaRequest)"}
 ```
 
 ### Error 2: Chat Forward Restriction

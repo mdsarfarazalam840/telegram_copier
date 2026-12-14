@@ -333,6 +333,44 @@ Resume order: create a private test channel → `test_batch_local.py --copy-to -
 
 ---
 
+## 6d. Going public (pre-audited 2026-12-14)
+
+**Why it helps:** Actions minutes are unlimited and free on public repos, which is the only way to
+get a 5-minute cadence for $0. Private repos are stuck at hourly (~1,440 of the 2,000 free minutes).
+
+### Audit result (done)
+
+- `git log --all --name-only`: **no** `.env`, `*.session`, `channels.json/csv`, key or credential file
+  has ever been committed.
+- Full-history grep for `SESSION_STRING=`, `API_HASH=`, `ghp_/gho_`, `sk-`, `xox*`: only the fake
+  placeholder `API_HASH=0123456789abcdef0123456789abcdef` in `README.md`.
+- Scrub done: `INDEXES.md` had a real source id in a logged error, now `-100XXXXXXXXXX`.
+- Secrets (`API_ID`, `API_HASH`, `SESSION_STRING`, `SOURCE_CHANNEL_IDS`, `DESTINATION_CHANNEL_ID`)
+  live only in GitHub Secrets. Workflow logs mask them (`dest=***`), so published logs leak nothing.
+- Forks never receive secrets, so a public copy cannot copy your channels.
+
+### Steps to flip
+
+```bash
+gh repo edit mdsarfarazalam840/telegram_copier   --visibility public --accept-visibility-change-consequences
+```
+
+Then in `.github/workflows/copier-loop.yml`:
+
+1. `cron: "17 * * * *"` -> `cron: "*/5 * * * *"`
+2. `LOOP_MAX_SECONDS: ${{ github.event.inputs.loop_seconds || '60' }}` -> `|| '0'`
+   (one pass per tick; a longer poll is pointless when a tick comes every 5 minutes)
+
+### Public-repo caveats
+
+- **Scheduled workflows are disabled after 60 days without repository activity.** Commit something
+  small at least every couple of months (a docs tweak works), or re-enable from the Actions tab.
+- Actions logs become public. Run output currently prints only counts and `dest=***`.
+- A secret committed by accident is instantly public and must be treated as burnt: rotate it
+  (`SESSION_STRING` = new QR login, then update the secret).
+
+---
+
 ## 7. Env vars touched by this session
 
 | Var | Default | Meaning |
