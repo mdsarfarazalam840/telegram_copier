@@ -254,19 +254,25 @@ New files: `.github/workflows/copier-loop.yml` and `run_loop_local.py`. The work
 **inside the runner** (no Appwrite needed; state stays in Telegram Saved Messages, so it shares the
 existing checkpoint).
 
-### Why a long loop job, not a frequent cron
+### Why hourly, and why not a long-lived job (corrected math)
 
-GitHub bills whole minutes per job on private repos (Free plan = **2,000 min/month**):
+Actions bills **per minute of wall clock** on private repos, and the Free plan gives
+**2,000 min/month (~67 min/day)**:
 
-| Approach | Runs/day | Minutes/month | Free? |
+| Cadence | Jobs/day | Minutes/month | Free? |
 | --- | --- | --- | --- |
-| `*/5` cron, ~1 min job | 288 | ~8,640 | ❌ billed (~$53/mo) |
-| `*/15` cron, ~2 min job | 96 | ~5,760 | ❌ billed |
-| **one job polling internally 5h40m, every 6h** | 4 | **~1,400** | ✅ |
+| every 5 min | 288 | ~12,960 | over (billed) |
+| every 15 min | 96 | ~4,320 | over |
+| every 30 min | 48 | ~2,160 | over |
+| **hourly (`17 * * * *`)** | 24 | **~1,440** | fits |
 
-So the job starts at `0 */6 * * *`, keeps its own 60 s loop for up to 5h40m, and exits before the 6 h
-cap. Coverage ≈ 23.5 h/day; the ~20 min hand-over gap is covered by the next run's catch-up pass
-(nothing lost, just later). `concurrency: copier-session` prevents two runs holding the session.
+A job that stays alive for hours costs exactly the minutes it runs, so one long job does **not**
+save anything versus many short ones (only job rounding makes short jobs slightly worse). Continuous
+polling = 1,440 min/day = ~43,200 min/month, i.e. ~$330 at $0.008/min, whichever way it is sliced.
+
+Therefore: **hourly**: is the free cadence on a private repo. For genuine near-real-time you need
+either a **public repo** (Actions minutes unlimited and free → `*/5` is fine) or a **free VM**
+(`service/`, sub-second). The workflow file carries both numbers in comments.
 
 ### API calls per run (the real optimisation)
 

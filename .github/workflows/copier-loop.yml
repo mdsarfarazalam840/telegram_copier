@@ -10,22 +10,33 @@
 # invalidates the session.
 #
 # Private repo budget (Free plan = 2,000 minutes/month, each job rounded up):
-#   this workflow   4 jobs/day x 350 min  = ~1,400 min/month   (fits)
-#   */15 cron       96 jobs/day x 2 min   = ~5,760 min/month   (over, billed)
-#   */5  cron      288 jobs/day x 1 min   = ~8,640 min/month   (over, billed)
-# Public repos: Actions minutes are free, so a 5-minute cron is affordable there.
+#   hourly  (this file)  24 jobs/day x ~2 min = ~1,440 min/month  FITS
+#   */30 cron            48 jobs/day x ~1.5 min = ~2,160 min/month  OVER
+#   */15 cron            96 jobs/day x ~1.5 min = ~4,320 min/month  OVER
+#   */5  cron           288 jobs/day x ~1.5 min = ~12,960 min/month  OVER
+# Public repos: Actions minutes are unlimited and free, so a */5 cron is fine there.
+# 24/7 polling on a private repo costs ~43,200 min/month (~$330), whichever way you
+# split it: one long job costs the same wall-clock minutes as many short ones.
 name: Copier loop
 
 on:
   schedule:
-    # Every 6 hours. Each job then polls for 5h40m and exits before the 6h cap,
-    # so coverage is ~23.5h/day with a short hand-over gap that the next run's
-    # catch-up pass covers (nothing is lost, it arrives a bit later).
-    - cron: "0 */6 * * *"
+    # HOURLY, at :17 to dodge GitHub's busiest minute.
+    #
+    # Why not more often, or a longer job? Actions bills per minute of wall clock on
+    # private repos, and the Free plan gives 2,000 min/month (~67 min/day):
+    #   every 5 min  -> 12,960 min/month  OVER (billed)
+    #   every 15 min ->  4,320 min/month  OVER
+    #   every 30 min ->  2,160 min/month  OVER
+    #   every 60 min -> ~1,440 min/month  FITS  <-- this line
+    # A job that stays alive for hours costs exactly as much as the hours it runs,
+    # so "one long job" does not save anything; only running less often does.
+    # Public repos get unlimited free minutes: there, use "*/5 * * * *".
+    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       loop_seconds:
-        description: "How long to keep polling (seconds). 0 = single run."
+        description: "How long to keep polling (seconds). 0 = single run, 300 = 5 min."
         required: false
         default: "0"
       source_ids:
@@ -103,5 +114,7 @@ jobs:
           ENABLE_CURSOR_GATE: "1"
           # --- loop control ---
           LOOP_INTERVAL_SECONDS: "60"
-          LOOP_MAX_SECONDS: ${{ github.event.inputs.loop_seconds || '20400' }}
+          # Scheduled runs poll for one minute (a ~2 min billed job, ~1,440 min/month).
+          # Manual dispatch defaults to a single run; pass loop_seconds=300 for 5 min.
+          LOOP_MAX_SECONDS: ${{ github.event.inputs.loop_seconds || '60' }}
         run: python run_loop_local.py --loop
