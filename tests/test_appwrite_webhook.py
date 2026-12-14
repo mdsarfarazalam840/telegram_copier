@@ -4096,3 +4096,96 @@ def test_parse_source_ids_dedupes_and_keeps_order(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("SOURCE_CHANNEL_IDS", "-1003, -1001,-1003 ,-1002,-1001")
 
     assert module._parse_source_ids() == (-1003, -1001, -1002)
+
+
+# --- resume support: mid-run checkpointing -----------------------------------
+
+
+def _checkpoint_test_settings(module):
+    return module.AppwriteSettings(
+        api_id=1,
+        api_hash="x",
+        session_string="y",
+        source_channel_ids=(-1001, -1002),
+        destination_channel_id=-2002,
+        limit_per_source=50,
+        lookback_minutes=10,
+    )
+
+
+def _checkpoint_test_mocks(module, monkeypatch, saves: list, messages_by_source):
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    messages_by_source = dict(messages_by_source)
+
+    async def fake_load_state(client):  # noqa: ANN001
+        return {"sources": {}}, 1
+
+    async def fake_save_state(client, state, state_message_id):  # noqa: ANN001
+        saves.append({k: dict(v) if isinstance(v, dict) else v for k, v in (state.get("sources") or {}).items()})
+        return 1, True
+
+    async def fake_prime(client, source_ids):  # noqa: ANN001
+        return {sid: f"peer{sid}" for sid in source_ids}, {}
+
+    async def fake_latest(client, source_ids, resolved):  # noqa: ANN001
+        return {}
+
+    async def fake_fetch(client, source_id, last_seen_id, cutoff_dt, **kwargs):  # noqa: ANN001, ANN003
+        return [
+            SimpleNamespace(id=mid, message=f"m{mid}", grouped_id=None, date=now, media=None, gif=False)
+            for mid in messages_by_source.get(source_id, [])
+        ]
+
+    async def fake_forward(**kwargs):  # noqa: ANN003
+        ids = tuple(int(mid) for mid in kwargs["message_ids"])
+        return len(ids), 0, ids
+
+    monkeypatch.setattr(module, "_load_state", fake_load_state)
+    monkeypatch.setattr(module, "_save_state", fake_save_state)
+    monkeypatch.setattr(module, "_prime_source_entities", fake_prime)
+    monkeypatch.setattr(module, "_latest_message_ids", fake_latest)
+    monkeypatch.setattr(module, "_fetch_recent_messages", fake_fetch)
+    monkeypatch.setattr(module, "_forward_with_fallback", fake_forward)
+    monkeypatch.setattr(module, "_load_recent_run_snapshot_ids", AsyncMock(return_value={}))
+    monkeypatch.setattr(module, "_save_run_window_ids", AsyncMock(return_value=[]))
+
+
+def test_state_checkpoint_saves_progress_mid_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    clear_env(monkeypatch)
+    monkeypatch.setenv("STATE_CHECKPOINT_SECONDS", "0")  # checkpoint after every group
+
+    saves: list[dict] = []
+    _checkpoint_test_mocks(module, monkeypatch, saves, {-1001: [11, 12], -1002: [21]})
+
+    result = asyncio.run(
+        module._copy_source_messages(client=SimpleNamespace(), settings=_checkpoint_test_settings(module))
+    )
+
+    assert result["copied"] == 3
+    # run-start save + at least one checkpoint per source + final save
+    assert result["state_checkpoints"] >= 2
+    assert len(saves) >= 3
+    # the last checkpoint must already contain the advanced cursors
+    assert int(saves[-1]["-1001"]["last_id"]) == 12
+    assert int(saves[-1]["-1002"]["last_id"]) == 21
+
+
+def test_state_checkpoint_throttled_still_saves_per_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    clear_env(monkeypatch)
+    monkeypatch.setenv("STATE_CHECKPOINT_SECONDS", "300")  # intra-source saves suppressed
+
+    saves: list[dict] = []
+    _checkpoint_test_mocks(module, monkeypatch, saves, {-1001: [11, 12], -1002: [21]})
+
+    result = asyncio.run(
+        module._copy_source_messages(client=SimpleNamespace(), settings=_checkpoint_test_settings(module))
+    )
+
+    assert result["copied"] == 3
+    # the forced per-source checkpoint still lands, so a crash resumes correctly
+    assert result["state_checkpoints"] == 2
+    assert int(saves[-1]["-1002"]["last_id"]) == 21

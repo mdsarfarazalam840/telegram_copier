@@ -379,6 +379,7 @@ Then in `.github/workflows/copier-loop.yml`:
 | `COPY_BATCH_PAUSE_SECONDS` | `1.0` | Pause between two copy calls (0–10). This is what keeps a bulk forward from bursting into FLOOD_WAIT; the app also paces instead of firing. |
 | `FLOOD_SLEEP_MAX_SECONDS` | `0` | A `FLOOD_WAIT` up to this many seconds is ridden out (sleep + retry the same chunk) instead of halting the run. `0` = always halt (old behaviour). |
 | `FLOOD_RETRY_ATTEMPTS` | `2` | How many times one chunk may be retried after a short flood wait (0–5). |
+| `STATE_CHECKPOINT_SECONDS` | `20` | Minimum gap between mid-run state saves. The cursor is persisted as it advances, so a run that dies halfway (job timeout, crash, OOM) resumes from the last checkpoint instead of re-copying the window. `0` = save after every delivery group (safest, more API calls). |
 | `ENABLE_TELEGRAM_STATE_FALLBACK` | `0` | Must be `1` on any runtime without `APPWRITE_*` (GitHub Actions). Without it the checkpoint is neither loaded nor saved, so every run re-copies the window. |
 | `PEER_DIALOGS_PRESCAN` | `1` | One `messages.getPeerDialogs` call returns the latest message id per source, so idle sources cost **no** history fetch. `0` restores one `iter_messages` per source (old behaviour). |
 | `RUN_CADENCE_SECONDS` | `0` | Set to the external-cron period (e.g. `60`) when a cron pings this function every N seconds. Clamps `RUN_TIME_BUDGET_SECONDS` to `cadence - 5` so a run can never overlap the next tick, and disables auto-continue (chaining would create that same overlap). |

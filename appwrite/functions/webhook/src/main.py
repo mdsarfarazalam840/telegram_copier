@@ -2210,6 +2210,18 @@ def _copy_batch_pause_seconds() -> float:
     return max(0.0, min(value, 10.0))
 
 
+def _state_checkpoint_seconds() -> int:
+    """Minimum gap between mid-run state saves (0 = save after every delivery)."""
+    raw = (os.getenv("STATE_CHECKPOINT_SECONDS") or "").strip()
+    if not raw:
+        return 20
+    try:
+        value = int(raw)
+    except ValueError:
+        return 20
+    return max(0, min(value, 300))
+
+
 def _run_cadence_seconds() -> int:
     """Seconds between scheduled starts (0 = not in cadence mode).
 
@@ -3306,6 +3318,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
     fetched_total = 0
     sources_with_new_messages = 0
     sources_unchanged_total = 0
+    checkpoints_total = 0
     state, state_message_id = await _load_state(client)
     if "sources" not in state:
         state = {"sources": {}}
@@ -3344,6 +3357,37 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
     changed = True
     state_message_id, did_update = await _save_state(client=client, state=state, state_message_id=state_message_id)
     state_updated = state_updated or did_update
+
+    # Resume support: a run that dies half way (job timeout, crash, OOM) must not
+    # restart from the beginning of the window and re-copy what it already sent.
+    # The cursor is persisted as it advances, so the next run continues from the
+    # last checkpoint instead of from scratch.
+    checkpoint_interval = _state_checkpoint_seconds()
+    last_checkpoint_at = time.monotonic()
+
+    async def _checkpoint(
+        source_key: str,
+        source_cursor: int,
+        source_recent: list[int],
+        dirty: bool,
+        force: bool = False,
+    ) -> None:
+        nonlocal state_message_id, state_updated, checkpoints_total, last_checkpoint_at, changed
+        if not dirty:
+            return
+        if not force and (time.monotonic() - last_checkpoint_at) < checkpoint_interval:
+            return
+        try:
+            _set_source_state(state, source_key, source_cursor, source_recent)
+            state_message_id, did_save = await _save_state(
+                client=client, state=state, state_message_id=state_message_id
+            )
+        except Exception:  # noqa: BLE001 - a failed checkpoint must not kill the run
+            return
+        state_updated = state_updated or did_save
+        checkpoints_total += 1
+        last_checkpoint_at = time.monotonic()
+        changed = True
 
     cutoff_dt = datetime.now(timezone.utc) - timedelta(minutes=settings.lookback_minutes)
     source_run_stats: dict[str, dict[str, Any]] = {}
@@ -3564,6 +3608,9 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
             sources_with_new_messages += 1
 
             for is_album, message_ids in _group_message_ids(messages):
+                # Throttled: persist progress made by the previous group, so a
+                # crash from here on resumes instead of re-copying it.
+                await _checkpoint(key, cursor_id, recent_ids, source_state_dirty)
                 if _deadline_reached(run_deadline):
                     run_deadline_hit = True
                     break
@@ -3722,6 +3769,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                                     "fetched": fetched_total,
                                     "sources_with_new_messages": sources_with_new_messages,
                                     "sources_unchanged": sources_unchanged_total,
+        "state_checkpoints": checkpoints_total,
                                     "sources": len(settings.source_channel_ids),
                                     "flood_wait_seconds": int(halt.seconds),
                                     "halted": 1,
@@ -3804,6 +3852,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                                 "fetched": fetched_total,
                                 "sources_with_new_messages": sources_with_new_messages,
                                 "sources_unchanged": sources_unchanged_total,
+        "state_checkpoints": checkpoints_total,
                                 "sources": len(settings.source_channel_ids),
                                 "flood_wait_seconds": int(halt.seconds),
                                 "halted": 1,
@@ -3881,6 +3930,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                         "fetched": fetched_total,
                         "sources_with_new_messages": sources_with_new_messages,
                         "sources_unchanged": sources_unchanged_total,
+        "state_checkpoints": checkpoints_total,
                         "sources": len(settings.source_channel_ids),
                         "flood_wait_seconds": int(halt.seconds),
                         "halted": 1,
@@ -3909,7 +3959,11 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                 _set_source_state(state, key, cursor_id, recent_ids)
                 updated_source_keys.append(key)
                 changed = True
+            # This source is done: make the resume point durable even if the next
+            # source (or the process) dies.
+            await _checkpoint(key, cursor_id, recent_ids, source_state_dirty, force=True)
         except Exception as source_exc:
+            await _checkpoint(key, cursor_id, recent_ids, source_state_dirty, force=True)
             source_stats["status"] = "error"
             source_stats["error"] = f"{type(source_exc).__name__}: {source_exc}"
             source_errors[key] = source_stats["error"]
@@ -4085,6 +4139,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
         "fetched": fetched_total,
         "sources_with_new_messages": sources_with_new_messages,
         "sources_unchanged": sources_unchanged_total,
+        "state_checkpoints": checkpoints_total,
         "sources": len(settings.source_channel_ids),
         "partial": run_partial,
         "deadline_reached": run_partial,
