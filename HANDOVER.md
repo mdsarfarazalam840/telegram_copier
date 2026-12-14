@@ -371,6 +371,22 @@ Then in `.github/workflows/copier-loop.yml`:
 
 ---
 
+### Runtime cadence (GitHub Actions, public repo)
+
+- Repo is **public**, so Actions minutes are free/unlimited: a long job costs nothing.
+- The cadence lives **inside** the job, not in the cron: `LOOP_INTERVAL_SECONDS=300`
+  makes one job poll every 5 minutes for `LOOP_MAX_SECONDS=3000` (50 min), and the
+  `*/5 * * * *` cron only hands off to the next job. GitHub's scheduler is best effort
+  (observed: zero scheduled runs in the first 25 minutes after enabling), so a short
+  one-pass job would silently drop the cadence.
+- `concurrency: copier-session` (no cancel) queues the next job behind the running
+  one, so coverage is continuous and two runtimes never share `SESSION_STRING`.
+- A manual dispatch defaults to `loop_seconds=0` (single pass) for quick verification.
+- Measured API cost on the live account, 16 sources, one idle pass: **13 RPC calls**
+  (2 GetDialogs for entity resolution, 1 GetPeerDialogs prescan, 1 state search,
+  3 state saves, connect handshake). Copying adds **1 GetHistory per source with news
+  and 1 ForwardMessages per 100 messages**, so 250 messages cost ~7 calls instead of 250.
+
 ## 7. Env vars touched by this session
 
 | Var | Default | Meaning |
