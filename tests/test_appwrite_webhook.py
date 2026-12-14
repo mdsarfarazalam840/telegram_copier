@@ -4088,3 +4088,11 @@ def test_copy_source_messages_records_cursor_for_empty_lookback(
 
     entry = (saved[-1].get("sources") or {}).get("-1001") or {}
     assert int(entry.get("last_id", 0)) == 777
+
+
+def test_parse_source_ids_dedupes_and_keeps_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    clear_env(monkeypatch)
+    monkeypatch.setenv("SOURCE_CHANNEL_IDS", "-1003, -1001,-1003 ,-1002,-1001")
+
+    assert module._parse_source_ids() == (-1003, -1001, -1002)

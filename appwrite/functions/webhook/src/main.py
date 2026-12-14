@@ -838,7 +838,10 @@ def _parse_source_ids() -> tuple[int, ...]:
     source_id_raw = os.getenv("SOURCE_CHANNEL_ID", "").strip()
 
     if source_ids_raw:
-        return tuple(int(part.strip()) for part in source_ids_raw.split(",") if part.strip())
+        parsed = [int(part.strip()) for part in source_ids_raw.split(",") if part.strip()]
+        # A source listed twice would be processed twice per run: wasted API calls,
+        # and a second copy of anything delivered before the cursor was persisted.
+        return tuple(dict.fromkeys(parsed))
     if source_id_raw:
         return (int(source_id_raw),)
     return ()
