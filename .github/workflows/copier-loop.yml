@@ -80,6 +80,11 @@ jobs:
           # --- behaviour ---
           COPY_MODE: copy
           LOOKBACK_MINUTES: ${{ github.event.inputs.lookback_minutes || '10' }}
+          # State persistence. This runner has no APPWRITE_* env, so without this flag
+          # both the loader and the saver no-op: no cursor, no dedupe window, and the
+          # same messages would be copied again on every 60 s iteration.
+          # 1 = keep the checkpoint in Telegram Saved Messages (state_saved=1 in the log).
+          ENABLE_TELEGRAM_STATE_FALLBACK: "1"
           LIMIT_PER_SOURCE: "200"
           RUN_TIME_BUDGET_SECONDS: "50"
           # Each loop iteration must finish well inside the interval.
