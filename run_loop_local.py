@@ -122,6 +122,17 @@ def main() -> int:
         try:
             result = core._run_once_sync(settings)
             print(f"[run {runs}] {_summary(result)}", flush=True)
+            # A run that copies messages without persisting the checkpoint will
+            # copy them again next iteration. That is the only duplicate path left,
+            # so shout about it instead of printing a quiet zero.
+            if int(result.get("copied") or 0) > 0 and not int(result.get("state_saved") or 0):
+                print(
+                    f"[run {runs}] DUPLICATE RISK: copied={result.get('copied')} but state_saved=0. "
+                    "The next run will re-copy the same window. Check ENABLE_TELEGRAM_STATE_FALLBACK "
+                    "(must be 1 when there is no APPWRITE_* config) and db_state_last_error.",
+                    file=sys.stderr,
+                    flush=True,
+                )
             if result.get("halted"):
                 wait = int(result.get("flood_wait_seconds") or 0)
                 if wait:

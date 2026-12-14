@@ -52,7 +52,7 @@ on:
         required: false
         default: ""
       force_full_copy:
-        description: "1 = re-copy everything in the lookback window (ignores cursor). Test only."
+        description: "1 = IGNORE the duplicate cursor and re-copy the window. Test only - causes duplicates."
         required: false
         default: ""
 
@@ -87,6 +87,8 @@ jobs:
           SOURCE_CHANNEL_IDS: ${{ github.event.inputs.source_ids || secrets.SOURCE_CHANNEL_IDS }}
           SOURCE_CHANNEL_USERNAMES: ${{ secrets.SOURCE_CHANNEL_USERNAMES }}
           DESTINATION_CHANNEL_ID: ${{ github.event.inputs.destination_id || secrets.DESTINATION_CHANNEL_ID }}
+          # Duplicate protection: 0 = normal (cursor gate + recent window). Never
+          # leave this at 1: it re-copies the whole lookback window on every run.
           FORCE_FULL_LOOKBACK_COPY: ${{ github.event.inputs.force_full_copy || '0' }}
           # --- behaviour ---
           COPY_MODE: copy
