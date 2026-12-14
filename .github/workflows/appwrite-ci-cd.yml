@@ -86,7 +86,18 @@ jobs:
     needs:
       - test
       - docker_publish
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    # MANUAL ONLY (2026-12-14).
+    #
+    # The copier now runs in GitHub Actions (copier-loop.yml). Deploying here would
+    # apply appwrite.json, whose function schedule used to be hourly - and two
+    # runtimes sharing one SESSION_STRING can trigger AuthKeyDuplicatedError, which
+    # permanently invalidates the session.
+    #
+    # It is also failing today because the Appwrite project is paused for inactivity
+    # on the free plan. Run this job by hand (Actions -> Appwrite CI/CD -> Run
+    # workflow) only after restoring the project AND confirming appwrite.json has no
+    # active schedule and that the copier-loop workflow is disabled.
+    if: github.event_name == 'workflow_dispatch'
     environment:
       name: production
 
