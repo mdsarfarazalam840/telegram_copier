@@ -282,6 +282,34 @@ Verified against real Telegram: for 4 sources the prescan returned exactly the s
 `get_messages(limit=1)` on each (16944 / 1004 / 93 / 2779 — all matched). Result metric
 `sources_unchanged` reports how many were skipped.
 
+### Verified end to end (2026-12-14, real run on GitHub)
+
+Proven on the hosted runner, not locally: a message posted by `IPO Mantra` was copied into the
+production destination `ALL in One Everything` (dest id 744898, `forwarded=NO`, text matched).
+
+| Run | Log |
+| --- | --- |
+| cold run (no state) | `copied=0 fetched=0 sources_unchanged=1 state_saved=1` |
+| second run | `sources_unchanged=17` |
+| 5-minute loop (6 iterations) | all `sources_unchanged=17 copied=0 state_saved=1 source_errors_count=0` |
+| forced single-source copy | `copied=1 fetched=1` -> message appeared in destination |
+
+Idle iteration cost with 17 sources: prescan (1) + state read (1-2) + state write (1) = **3-4 API calls**
+(a full fetch of every source would be 17+).
+
+**Three bugs the live test exposed and fixed:**
+
+1. **No state on the runner.** No `APPWRITE_*` env there and the Telegram state fallback is off by
+   default, so `_load_state` returned `{}` and `_save_state` returned False: no cursor, no dedupe
+   window, and the same lookback window would be re-copied every 60 s. Fixed with
+   `ENABLE_TELEGRAM_STATE_FALLBACK: "1"` in the workflow (state now lives in Saved Messages,
+   message id 800 during the test).
+2. **Idle sources never got a cursor.** A source with `last_id=0` was re-fetched forever because the
+   prescan skip needs a cursor. When the lookback window is empty the run now stores the prescan's
+   latest id (`status: caught_up`), so the next run skips it.
+3. **No way to test without touching production.** `workflow_dispatch` gained `source_ids`,
+   `destination_id`, `lookback_minutes`, `force_full_copy` overrides (per dispatch only).
+
 ### Must-do before enabling
 
 1. **Stop the Appwrite function schedule** — two runtimes on one `SESSION_STRING` can trigger
@@ -307,5 +335,6 @@ Resume order: create a private test channel → `test_batch_local.py --copy-to -
 | `COPY_BATCH_PAUSE_SECONDS` | `1.0` | Pause between two copy calls (0–10). This is what keeps a bulk forward from bursting into FLOOD_WAIT; the app also paces instead of firing. |
 | `FLOOD_SLEEP_MAX_SECONDS` | `0` | A `FLOOD_WAIT` up to this many seconds is ridden out (sleep + retry the same chunk) instead of halting the run. `0` = always halt (old behaviour). |
 | `FLOOD_RETRY_ATTEMPTS` | `2` | How many times one chunk may be retried after a short flood wait (0–5). |
+| `ENABLE_TELEGRAM_STATE_FALLBACK` | `0` | Must be `1` on any runtime without `APPWRITE_*` (GitHub Actions). Without it the checkpoint is neither loaded nor saved, so every run re-copies the window. |
 | `PEER_DIALOGS_PRESCAN` | `1` | One `messages.getPeerDialogs` call returns the latest message id per source, so idle sources cost **no** history fetch. `0` restores one `iter_messages` per source (old behaviour). |
 | `RUN_CADENCE_SECONDS` | `0` | Set to the external-cron period (e.g. `60`) when a cron pings this function every N seconds. Clamps `RUN_TIME_BUDGET_SECONDS` to `cadence - 5` so a run can never overlap the next tick, and disables auto-continue (chaining would create that same overlap). |
