@@ -27,7 +27,23 @@ on:
       loop_seconds:
         description: "How long to keep polling (seconds). 0 = single run."
         required: false
-        default: "20400"
+        default: "0"
+      source_ids:
+        description: "Override SOURCE_CHANNEL_IDS (comma separated, e.g. -100123). Empty = repo secret."
+        required: false
+        default: ""
+      destination_id:
+        description: "Override DESTINATION_CHANNEL_ID for a test run. Empty = repo secret."
+        required: false
+        default: ""
+      lookback_minutes:
+        description: "Override LOOKBACK_MINUTES (empty = 10). Use 60 when testing an older message."
+        required: false
+        default: ""
+      force_full_copy:
+        description: "1 = re-copy everything in the lookback window (ignores cursor). Test only."
+        required: false
+        default: ""
 
 # Never let two runs hold the same Telegram session at once.
 concurrency:
@@ -55,12 +71,15 @@ jobs:
           API_ID: ${{ secrets.API_ID }}
           API_HASH: ${{ secrets.API_HASH }}
           SESSION_STRING: ${{ secrets.SESSION_STRING }}
-          SOURCE_CHANNEL_IDS: ${{ secrets.SOURCE_CHANNEL_IDS }}
+          # A manual dispatch can point these three anywhere, so a test can copy
+          # into a scratch channel without touching production.
+          SOURCE_CHANNEL_IDS: ${{ github.event.inputs.source_ids || secrets.SOURCE_CHANNEL_IDS }}
           SOURCE_CHANNEL_USERNAMES: ${{ secrets.SOURCE_CHANNEL_USERNAMES }}
-          DESTINATION_CHANNEL_ID: ${{ secrets.DESTINATION_CHANNEL_ID }}
+          DESTINATION_CHANNEL_ID: ${{ github.event.inputs.destination_id || secrets.DESTINATION_CHANNEL_ID }}
+          FORCE_FULL_LOOKBACK_COPY: ${{ github.event.inputs.force_full_copy || '0' }}
           # --- behaviour ---
           COPY_MODE: copy
-          LOOKBACK_MINUTES: "10"
+          LOOKBACK_MINUTES: ${{ github.event.inputs.lookback_minutes || '10' }}
           LIMIT_PER_SOURCE: "200"
           RUN_TIME_BUDGET_SECONDS: "50"
           # Each loop iteration must finish well inside the interval.
