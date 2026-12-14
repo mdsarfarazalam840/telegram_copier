@@ -1482,6 +1482,33 @@ async def _prime_source_entities(client: Any, source_ids: tuple[int, ...]) -> tu
     resolved: dict[int, Any] = {}
     errors: dict[str, str] = {}
     unresolved: list[int] = []
+
+    # Resolve every source with a single dialogs pass instead of one
+    # `channels.GetChannels` round trip per source: Telethon's
+    # `get_input_entity(int)` fetches each unknown -100... id separately, so 16
+    # sources spent 16 calls before any work started. `get_dialogs` returns the
+    # access hash for every dialog at once (2 calls for ~120 dialogs), and the
+    # per-source path stays as a backstop for anything missing from the list.
+    try:
+        from telethon.utils import get_input_peer, get_peer_id
+    except Exception:  # pragma: no cover - telethon always ships these
+        get_input_peer = None  # type: ignore[assignment]
+
+    get_dialogs = getattr(client, "get_dialogs", None)
+    if get_input_peer is not None and callable(get_dialogs):
+        try:
+            dialogs = await _resolve_awaitable(get_dialogs(limit=None))
+        except Exception:
+            dialogs = []
+        for dialog in dialogs or []:
+            entity = getattr(dialog, "entity", None)
+            if entity is None:
+                continue
+            try:
+                resolved[int(get_peer_id(entity))] = get_input_peer(entity)
+            except Exception:
+                continue
+
     username_values = [
         value.strip()
         for value in os.getenv("SOURCE_CHANNEL_USERNAMES", "").split(",")
@@ -1493,6 +1520,8 @@ async def _prime_source_entities(client: Any, source_ids: tuple[int, ...]) -> tu
         if index < len(username_values)
     }
     for source_id in source_ids:
+        if source_id in resolved:
+            continue
         try:
             resolved[source_id] = await _resolve_awaitable(get_input_entity(source_id))
         except Exception:

@@ -1208,30 +1208,33 @@ def test_save_state_recovers_from_unique_state_key_conflict(monkeypatch: pytest.
 
 
 def test_prime_source_entities_loads_dialogs_for_fresh_session() -> None:
+    """Dialogs resolve sources in one pass; anything missing falls back per source."""
+    from telethon.tl.types import Channel
+
     module = load_module()
     calls = {"input": 0, "dialogs": 0}
 
     async def get_input_entity(source_id):  # noqa: ANN001
         calls["input"] += 1
-        if calls["input"] == 1:
-            raise ValueError("Could not find input entity")
         return f"input-peer:{source_id}"
 
     async def get_dialogs(limit=None):  # noqa: ANN001
         calls["dialogs"] += 1
         assert limit is None
-        return []
+        return [SimpleNamespace(entity=Channel(id=1, title="t", photo=None, date=None, access_hash=5))]
 
     resolved, errors = asyncio.run(
         module._prime_source_entities(
             SimpleNamespace(get_input_entity=get_input_entity, get_dialogs=get_dialogs),
-            (-1001,),
+            (-1000000000001, -1000000000002),
         )
     )
 
-    assert resolved == {-1001: "input-peer:-1001"}
+    assert set(resolved) == {-1000000000001, -1000000000002}
     assert errors == {}
+    # one dialogs pass for everything, one fallback call for the single miss
     assert calls["dialogs"] == 1
+    assert calls["input"] == 1
 
 
 def test_prime_source_entities_reports_inaccessible_source_without_aborting_others() -> None:
@@ -4267,3 +4270,41 @@ def test_crashed_run_resumes_from_last_checkpoint(monkeypatch: pytest.MonkeyPatc
     assert fetches[-1] == 12, f"second run fetched from {fetches[-1]}, expected the saved cursor 12"
     # 13 is retried (it never landed) and 14 follows; 11/12 are not sent again.
     assert delivered == [11, 12, 13, 14]
+
+
+def test_prime_source_entities_resolves_all_sources_with_one_dialogs_pass() -> None:
+    """Resolving 5 sources must not cost one GetChannels call per source."""
+    from telethon.tl.types import Channel
+
+    module = load_module()
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.get_dialogs_calls = 0
+            self.get_input_entity_calls = 0
+
+        async def get_dialogs(self, limit=None):  # noqa: ANN001
+            self.get_dialogs_calls += 1
+            return [
+                SimpleNamespace(entity=Channel(id=n, title="t", photo=None, date=None, access_hash=7))
+                for n in (1, 2, 3, 4, 5)
+            ]
+
+        async def get_input_entity(self, peer):  # noqa: ANN001
+            self.get_input_entity_calls += 1
+            raise AssertionError("per-source resolution must not run when dialogs resolved it")
+
+    client = FakeClient()
+    resolved, errors = asyncio.run(
+        module._prime_source_entities(
+            client,
+            (-1000000000001, -1000000000002, -1000000000003, -1000000000004, -1000000000005),
+        )
+    )
+
+    assert client.get_dialogs_calls == 1
+    assert client.get_input_entity_calls == 0
+    assert set(resolved) == {
+        -1000000000001, -1000000000002, -1000000000003, -1000000000004, -1000000000005
+    }
+    assert errors == {}

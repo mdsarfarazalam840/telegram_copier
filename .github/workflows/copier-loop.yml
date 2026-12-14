@@ -31,8 +31,10 @@ on:
     #   every 60 min -> ~1,440 min/month  FITS  <-- this line
     # A job that stays alive for hours costs exactly as much as the hours it runs,
     # so "one long job" does not save anything; only running less often does.
-    # Public repos get unlimited free minutes: there, use "*/5 * * * *".
-    - cron: "17 * * * *"
+    # This repo is PUBLIC (flipped 2026-11-10), so Actions minutes are free and
+    # unlimited: every 5 minutes costs nothing. If it ever goes private again,
+    # revert to "17 * * * *" or the monthly quota is blown within days.
+    - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
       loop_seconds:
@@ -120,7 +122,8 @@ jobs:
           ENABLE_CURSOR_GATE: "1"
           # --- loop control ---
           LOOP_INTERVAL_SECONDS: "60"
-          # Scheduled runs poll for one minute (a ~2 min billed job, ~1,440 min/month).
-          # Manual dispatch defaults to a single run; pass loop_seconds=300 for 5 min.
-          LOOP_MAX_SECONDS: ${{ github.event.inputs.loop_seconds || '60' }}
+          # One pass per tick: the cron grid is the loop now, so the job does its
+          # work and exits in ~1 min instead of idling. Pass loop_seconds=300 to
+          # keep a manual dispatch polling for 5 minutes.
+          LOOP_MAX_SECONDS: ${{ github.event.inputs.loop_seconds || '0' }}
         run: python run_loop_local.py --loop
