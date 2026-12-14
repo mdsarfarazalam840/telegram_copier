@@ -161,6 +161,25 @@ python generate_session_string.py  # new SESSION_STRING (one runtime per session
 
 ---
 
+## 5b. Dependency security (2026-12-14)
+
+Open Dependabot alert #3 — `GHSA-37g9-w4hg-h9qr` / `CVE-2026-140009`, high (CVSS 7.5):
+`ws < 8.23.0` buffers automatic pong frames without bound, so a peer that floods Ping frames without
+reading the socket can exhaust memory. Path: `frontend` → `appwrite@29.1.0` → `mqtt@5.15.2` → `ws@8.22.0`.
+
+Fixed locally on branch `Dev` (commit `fix(deps): pin ws to 8.23.2`, rebased onto `origin/main`):
+
+- `frontend/package.json` gained `"overrides": { "ws": "8.23.2" }` so future installs stay patched
+- `frontend/package-lock.json` refreshed — **only** `ws` changed (8.22.0 → 8.23.2), no other bumps
+- Verified: `npm audit` → 0 vulnerabilities, `npm test` 9/9, `npm run build` OK, `npm ci` clean
+- `ws`/`mqtt` are tree-shaken out of the shipped bundle (no `mqtt`/`permessage-deflate` in `dist/`), so the
+  static dashboard was not exploitable; the risk was build/dev-time and supply chain
+
+Not pushed yet. To land it: `git push origin Dev` then merge `Dev` → `main` (or `git push origin Dev:main`,
+which fast-forwards). Dependabot re-scans `main` and closes #3 automatically.
+
+---
+
 ## 6. Housekeeping / known issues
 
 - 12 stale tests in `tests/test_main.py` (see §2). They add noise to CI: `.github/workflows/appwrite-ci-cd.yml`
