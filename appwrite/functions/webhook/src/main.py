@@ -2293,6 +2293,29 @@ def _flood_retry_attempts() -> int:
     return max(0, min(value, 5))
 
 
+def _is_transient_copy_error(exc: BaseException) -> bool:
+    """True for Telegram 5xx ("workers are too busy") style failures.
+
+    These mean the request was too heavy or the backend was overloaded and nothing
+    was created, so retrying a smaller chunk is safe. Checked by name as well as
+    type so tests and older telethon versions behave the same way.
+    """
+    if type(exc).__name__ in {
+        "ServerError",
+        "RpcCallFailError",
+        "TimedOutError",
+        "InterdcCallErrorError",
+        "InterdcCallRichErrorError",
+        "WorkerBusyTooLongRetryError",
+    }:
+        return True
+    try:
+        from telethon import errors as tl_errors
+    except Exception:  # pragma: no cover
+        return False
+    return isinstance(exc, (tl_errors.ServerError, tl_errors.TimedOutError, tl_errors.RpcCallFailError))
+
+
 def _batch_copy_eligible(message: Any) -> bool:
     """True when a message can be copied in a batch with no per-message work.
 
@@ -2401,18 +2424,21 @@ async def _deliver_copy_batch(
     flood_ceiling = _flood_sleep_max_seconds()
     flood_attempts = _flood_retry_attempts()
 
-    for index, start in enumerate(range(0, len(ordered), size)):
-        chunk = ordered[start : start + size]
-        # Pace the calls: a bulk forward in the app is sent as a steady stream of
-        # chunks, not a burst, and that is what keeps FLOOD_WAIT away.
-        if index > 0 and pause_seconds:
-            await asyncio.sleep(pause_seconds)
+    async def deliver_one(chunk: list[int], depth: int = 0) -> tuple[int, int, set[int], Any]:
+        """Copy one chunk; on a Telegram 5xx ("workers too busy") split it in half.
 
+        Telethon already retries ServerError five times with a 2 s pause before
+        raising, so by the time we see `WorkerBusyTooLongRetryError` the request is
+        simply too heavy for one call. Halving it keeps the work on the fast
+        forward path; the old code dropped the whole chunk to per-message re-upload
+        (100 downloads + 100 sends for a 100-message chunk), which is slower, burns
+        the run budget and causes more 5xx errors in turn.
+        """
         attempt = 0
         while True:
             try:
                 if len(chunk) == 1:
-                    chunk_copied, chunk_skipped, chunk_ids = await _forward_with_fallback(
+                    got_copied, got_skipped, got_ids = await _forward_with_fallback(
                         client=client,
                         destination_channel_id=destination_channel_id,
                         source_id=source_id,
@@ -2430,8 +2456,8 @@ async def _deliver_copy_batch(
                         from_peer=from_peer,
                         drop_author=True,
                     )
-                    chunk_copied, chunk_skipped, chunk_ids = len(chunk), 0, set(chunk)
-                break
+                    got_copied, got_skipped, got_ids = len(chunk), 0, set(chunk)
+                return got_copied, got_skipped, got_ids, None
             except FloodWaitError as exc:
                 waited = int(getattr(exc, "seconds", 0) or 0)
                 # Short flood waits are ridden out (the app does the same); long
@@ -2440,36 +2466,64 @@ async def _deliver_copy_batch(
                     attempt += 1
                     await asyncio.sleep(waited)
                     continue
-                halt = FloodHalt(
+                return 0, 0, set(), FloodHalt(
                     seconds=waited,
-                    processed_ids=tuple(sorted(handled)),
-                    copied=copied,
-                    skipped=skipped,
+                    processed_ids=(),
+                    copied=0,
+                    skipped=0,
                 )
-                break
             except FloodHalt as exc:
-                # Raised deeper in the fallback path: keep its counts and stop here
-                # so the caller can raise it inside its own flood-wait handler.
-                halt = FloodHalt(
-                    seconds=int(exc.seconds),
-                    processed_ids=tuple(sorted(handled | {int(mid) for mid in exc.processed_ids})),
-                    copied=copied + int(exc.copied),
-                    skipped=skipped + int(exc.skipped),
-                )
-                break
-            except Exception:
+                # Raised deeper in the fallback path: keep its counts and stop.
+                return int(exc.copied), int(exc.skipped), {int(mid) for mid in exc.processed_ids}, exc
+            except Exception as exc:
+                if _is_transient_copy_error(exc) and len(chunk) > 1 and depth < 4:
+                    if pause_seconds:
+                        await asyncio.sleep(pause_seconds)
+                    middle = len(chunk) // 2
+                    total_copied = 0
+                    total_skipped = 0
+                    total_ids: set[int] = set()
+                    for half in (chunk[:middle], chunk[middle:]):
+                        half_copied, half_skipped, half_ids, half_halt = await deliver_one(half, depth + 1)
+                        total_copied += int(half_copied)
+                        total_skipped += int(half_skipped)
+                        total_ids.update(int(mid) for mid in half_ids)
+                        if half_halt is not None:
+                            return total_copied, total_skipped, total_ids, FloodHalt(
+                                seconds=int(half_halt.seconds),
+                                processed_ids=tuple(sorted(total_ids | {int(mid) for mid in half_halt.processed_ids})),
+                                copied=int(getattr(half_halt, "copied", 0) or 0) + total_copied,
+                                skipped=int(getattr(half_halt, "skipped", 0) or 0) + total_skipped,
+                            )
+                    return total_copied, total_skipped, total_ids, None
                 # Forward-restricted source, invalid IDs, or a client without
                 # forward_messages (tests/older runtimes): degrade to the established
                 # per-message copy path for this chunk only.
-                chunk_copied, chunk_skipped, chunk_ids = await _repost_messages_without_forward(
+                got_copied, got_skipped, got_ids = await _repost_messages_without_forward(
                     client=client,
                     destination_channel_id=destination_channel_id,
                     source_id=source_id,
                     message_ids=chunk,
                     **source_entity_kwargs,
                 )
-                break
+                return got_copied, got_skipped, set(got_ids), None
+
+    for index, start in enumerate(range(0, len(ordered), size)):
+        chunk = ordered[start : start + size]
+        # Pace the calls: a bulk forward in the app is sent as a steady stream of
+        # chunks, not a burst, and that is what keeps FLOOD_WAIT away.
+        if index > 0 and pause_seconds:
+            await asyncio.sleep(pause_seconds)
+
+        chunk_copied, chunk_skipped, chunk_ids, halt = await deliver_one(chunk)
         if halt is not None:
+            if isinstance(halt, FloodHalt):
+                halt = FloodHalt(
+                    seconds=int(halt.seconds),
+                    processed_ids=tuple(sorted(handled | {int(mid) for mid in halt.processed_ids})),
+                    copied=copied + int(halt.copied),
+                    skipped=skipped + int(halt.skipped),
+                )
             break
         copied += int(chunk_copied)
         skipped += int(chunk_skipped)

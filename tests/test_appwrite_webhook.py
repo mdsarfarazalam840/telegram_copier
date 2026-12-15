@@ -4308,3 +4308,81 @@ def test_prime_source_entities_resolves_all_sources_with_one_dialogs_pass() -> N
         -1000000000001, -1000000000002, -1000000000003, -1000000000004, -1000000000005
     }
     assert errors == {}
+
+
+# --- Telegram 5xx ("workers are too busy"): split the batch, do not re-upload ---
+
+
+def test_copy_batch_splits_on_worker_busy_instead_of_reuploading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module()
+    monkeypatch.setenv("COPY_MODE", "copy")
+    monkeypatch.setenv("COPY_BATCH_SIZE", "8")
+    monkeypatch.setenv("COPY_BATCH_PAUSE_SECONDS", "0")
+
+    class WorkerBusyTooLongRetryError(Exception):
+        pass
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.calls: list[list[int]] = []
+
+        async def forward_messages(self, **kwargs):  # noqa: ANN003
+            ids = list(kwargs["messages"])
+            self.calls.append(ids)
+            if len(ids) > 2:
+                raise WorkerBusyTooLongRetryError("Telegram workers are too busy")
+            return []
+
+    async def boom(**kwargs):  # noqa: ANN003
+        raise AssertionError("per-message re-upload must not run for a 5xx error")
+
+    monkeypatch.setattr(module, "_repost_messages_without_forward", boom)
+
+    client = FakeClient()
+    copied, skipped, handled, halt = asyncio.run(
+        module._deliver_copy_batch(
+            client=client,
+            destination_channel_id=-2002,
+            source_id=-1001,
+            message_ids=list(range(1, 9)),
+        )
+    )
+
+    assert halt is None
+    assert copied == 8 and skipped == 0
+    assert handled == set(range(1, 9))
+    # 8 -> two 4s -> four 2s; the oversized calls failed, the halves succeeded
+    assert [len(c) for c in client.calls] == [8, 4, 2, 2, 4, 2, 2]
+
+
+def test_copy_batch_still_reuploads_on_a_non_transient_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module()
+    monkeypatch.setenv("COPY_MODE", "copy")
+    monkeypatch.setenv("COPY_BATCH_SIZE", "4")
+    monkeypatch.setenv("COPY_BATCH_PAUSE_SECONDS", "0")
+
+    class FakeClient:
+        async def forward_messages(self, **kwargs):  # noqa: ANN003
+            raise ValueError("chat is forward-restricted")
+
+    async def fake_repost(**kwargs):  # noqa: ANN003
+        ids = [int(m) for m in kwargs["message_ids"]]
+        return len(ids), 0, set(ids)
+
+    monkeypatch.setattr(module, "_repost_messages_without_forward", fake_repost)
+
+    copied, skipped, handled, halt = asyncio.run(
+        module._deliver_copy_batch(
+            client=FakeClient(),
+            destination_channel_id=-2002,
+            source_id=-1001,
+            message_ids=[1, 2, 3, 4],
+        )
+    )
+
+    assert copied == 4 and halt is None
+    assert handled == {1, 2, 3, 4}

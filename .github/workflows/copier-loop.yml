@@ -112,14 +112,20 @@ jobs:
           # last saved message instead of re-copying the window.
           STATE_CHECKPOINT_SECONDS: "15"
           LIMIT_PER_SOURCE: "200"
-          RUN_TIME_BUDGET_SECONDS: "50"
+          # A busy source can deliver 20-60 posts in one 5-minute window, and a
+          # 100-message forward made Telegram answer WORKER_BUSY_TOO_LONG_RETRY
+          # (5xx). With the 180 s budget a heavy pass now finishes instead of being
+          # cut off (partial=1) after the retries ate the old 50 s.
+          RUN_TIME_BUDGET_SECONDS: "180"
           # Each loop iteration must finish well inside the interval.
-          RUN_CADENCE_SECONDS: "60"
+          RUN_CADENCE_SECONDS: "300"
           AUTO_CONTINUE: "0"
           # --- few API calls / few flood waits ---
           PEER_DIALOGS_PRESCAN: "1"        # 1 call tells us which sources changed
-          COPY_BATCH_SIZE: "100"           # one copy call per 100 messages
-          COPY_BATCH_PAUSE_SECONDS: "1"    # pace between copy calls
+          # 25, not 100: Telegram answers WORKER_BUSY_TOO_LONG_RETRY when a single
+          # forward is heavy, and the noisy retries cost more than the calls saved.
+          COPY_BATCH_SIZE: "25"            # one copy call per 25 messages
+          COPY_BATCH_PAUSE_SECONDS: "2"    # pace between copy calls
           FLOOD_SLEEP_MAX_SECONDS: "30"    # ride out short flood waits
           FLOOD_RETRY_ATTEMPTS: "2"
           # --- filters (same as the Appwrite function) ---

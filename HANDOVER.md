@@ -371,6 +371,15 @@ Then in `.github/workflows/copier-loop.yml`:
 
 ---
 
+- **Telegram 5xx on bulk copies (`WorkerBusyTooLongRetryError`)**: Telegram answers 5xx when one
+  `ForwardMessages` call is too heavy; Telethon logs "Telegram is having internal issues" and
+  retries 5x with a 2 s pause before raising. Tuning that fixed it: `COPY_BATCH_SIZE=25`,
+  `COPY_BATCH_PAUSE_SECONDS=2`, `RUN_TIME_BUDGET_SECONDS=180` with `RUN_CADENCE_SECONDS=300`
+  (the old 50 s budget got eaten by retries -> `partial=1`). In code, a 5xx on a multi-message
+  chunk now **splits the chunk in half** and retries the halves (down to single ids) instead of
+  dropping the whole chunk to per-message re-upload; only non-transient errors
+  (forward-restricted chat, invalid ids) use the per-message path.
+
 ### Runtime cadence (GitHub Actions, public repo)
 
 - Repo is **public**, so Actions minutes are free/unlimited.
