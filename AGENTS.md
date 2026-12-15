@@ -66,7 +66,7 @@
     e.g. the banned `𝙰𝚍𝚞𝚕𝚝 𝙱𝚊𝚌𝚔𝚞𝚙 ➥「18+ BACK-UP🔞 (https://t.me/backupx08)」` block.
   - Also removes `youtube.com` URLs/tokens and words `mc`, `bc` (case-insensitive whole words).
   - Normal Telegram links are preserved unless `STRIP_T_LINKS=1`; ad-footer links are removed as part of the dropped footer line.
-  - Promo channel signatures are dropped whole-line, matched on NFKC-normalised text (so math-bold styling counts as plain text): promo usernames in `AD_PROMO_USERNAMES` (`allhty4ku` — covers `💀 @allhty4ku`, `📢 Official Network: @allhty4ku`, `t.me/allhty4ku`), the Darkflix Vault signature (`♛ 𝐃𝐀𝐑𝐊𝐅𝐋𝐈𝐗 𝐕𝐀𝐔𝐋𝐓 • ♛` and its `(https://t.me/allhty4ku)` variant), plus the older `backupx08`/ULTRON/DVDWO phrases. Ordinary text mentioning "vault" (e.g. `Credits:- WAYNESVAULT`) is kept.
+  - Promo channel signatures are dropped whole-line, matched on NFKC-normalised text (so math-bold styling counts as plain text): promo usernames in `AD_PROMO_USERNAMES` (`allhty4ku` — covers `💀 @allhty4ku`, `📢 Official Network: @allhty4ku`, `t.me/allhty4ku`; `darkvipown` — covers `👑 @DarkVIPown 👑` and `[@DarkVIPown]` trailing lines), the Darkflix Vault signature (`♛ 𝐃𝐀𝐑𝐊𝐅𝐋𝐈𝐗 𝐕𝐀𝐔𝐋𝐓 • ♛` and its `(https://t.me/allhty4ku)` variant), plus the older `backupx08`/ULTRON/DVDWO phrases. Ordinary text mentioning "vault" (e.g. `Credits:- WAYNESVAULT`) is kept.
 - Hard skips (not copied/forwarded):
   - Any message text matching ad markers (`#ad`, `insideads*`)
   - Any message that is *only* promotional/ad footer content; with `BLOCK_ANY_FOOTER_AD_MESSAGE=1`, any message containing one

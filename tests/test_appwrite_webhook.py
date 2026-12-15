@@ -4442,3 +4442,35 @@ def test_darkflix_pure_footer_message_is_skipped(monkeypatch: pytest.MonkeyPatch
     assert module._should_skip_message_text(DARKFLIX_SIGNATURE_LINKED) is True
     # a real post that merely carries the footer is still copied (footer stripped)
     assert module._should_skip_message_text(f"{DARKFLIX_SIGNATURE}\n🎬 Movie.mkv") is False
+
+
+def test_sanitize_strips_darkvipown_signature_lines(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    monkeypatch.setenv("BLOCK_FOOTER_AD_MESSAGES", "1")
+    text = (
+        "🎬 Only_Murders_in_the_Building_S01E03.mkv\n"
+        "💾 SIZE ◈ 155.69 MB • mkv\n"
+        "✦･ﾟ: ✦･ﾟ: 👑 @DarkVIPown 👑 :･ﾟ✦:･ﾟ✦"
+    )
+    assert module._sanitize_message_text(text) == (
+        "🎬 Only_Murders_in_the_Building_S01E03.mkv\n💾 SIZE ◈ 155.69 MB • mkv"
+    )
+
+    text2 = "🎬 Film.mkv\n☞ ✧･ﾟ: ✧･ﾟ: [@DarkVIPown] :･ﾟ✧:･ﾟ✧"
+    assert module._sanitize_message_text(text2) == "🎬 Film.mkv"
+
+
+def test_sanitize_strips_darkflix_and_darkvipown_together(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module()
+    monkeypatch.setenv("BLOCK_FOOTER_AD_MESSAGES", "1")
+    text = (
+        "♛ 𝐃𝐀𝐑𝐊𝐅𝐋𝐈𝐗 𝐕𝐀𝐔𝐋𝐓 • ♛\n"
+        "🎬 Ghosts_2021_S02E09.mkv\n"
+        "╚══════════════════════╝\n"
+        "✦･ﾟ: ✦･ﾟ: 👑 @DarkVIPown 👑 :･ﾟ✦:･ﾟ✦"
+    )
+    assert module._sanitize_message_text(text) == (
+        "🎬 Ghosts_2021_S02E09.mkv\n╚══════════════════════╝"
+    )

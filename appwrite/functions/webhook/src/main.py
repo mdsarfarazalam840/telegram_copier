@@ -36,9 +36,11 @@ AD_FOOTER_KEYWORD_PATTERN = re.compile(
 # Promo channels that are appended to posts as a signature. Any line that
 # mentions one of these usernames (as @name or as a t.me/name link) is a footer
 # and is dropped, whatever else the line says.
-AD_PROMO_USERNAMES = ("allhty4ku",)
+AD_PROMO_USERNAMES = ("allhty4ku", "darkvipown")
 AD_PROMO_USERNAME_PATTERN = re.compile(
-    r"(?:@|(?:https?://)?(?:t\.me|telegram\.me)/)(?:allhty4ku)\b",
+    r"(?:@|\[@|(?:https?://)?(?:t\.me|telegram\.me)/)(?:"
+    + "|".join(AD_PROMO_USERNAMES)
+    + r")\b",
     re.IGNORECASE,
 )
 # Styled-unicode signatures. "♛ 𝐃𝐀𝐑𝐊𝐅𝐋𝐈𝐗 𝐕𝐀𝐔𝐋𝐓 • ♛" uses mathematical-bold
@@ -57,6 +59,8 @@ FOOTER_PHRASES = (
     "♛ 𝐃𝐀𝐑𝐊𝐅𝐋𝐈𝐗 𝐕𝐀𝐔𝐋𝐓 ♛",
     "💀 @allhty4ku",
     "📢 Official Network: @allhty4ku",
+    "✦･ﾟ: ✦･ﾟ: 👑 @DarkVIPown 👑 :･ﾟ✦:･ﾟ✦",
+    "☞ ✧･ﾟ: ✧･ﾟ: [@DarkVIPown] :･ﾟ✧:･ﾟ✧",
 )
 IST_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 
