@@ -156,4 +156,11 @@ jobs:
             echo "another copier run is queued or running ($others) - not chaining"
             exit 0
           fi
-          gh api -X POST "repos/$REPO/actions/workflows/copier-loop.yml/dispatches"             -f ref=main -f "inputs[loop_seconds]=$CHAIN_SECONDS"             && echo "chained the next run (${CHAIN_SECONDS}s)"
+          if gh api -X POST "repos/$REPO/actions/workflows/copier-loop.yml/dispatches"                -f ref=main -f "inputs[loop_seconds]=$CHAIN_SECONDS"; then
+            echo "chained the next run (${CHAIN_SECONDS}s)"
+          else
+            # Visible on purpose: a silent chain break would look like "the copier
+            # is idle" with a green tick. Red here, and the hourly cron re-seeds.
+            echo "::error::could not chain the next run - the hourly cron will re-seed the chain"
+            exit 1
+          fi
