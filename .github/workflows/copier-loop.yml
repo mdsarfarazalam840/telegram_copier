@@ -122,9 +122,10 @@ jobs:
           AUTO_CONTINUE: "0"
           # --- few API calls / few flood waits ---
           PEER_DIALOGS_PRESCAN: "1"        # 1 call tells us which sources changed
-          # 25, not 100: Telegram answers WORKER_BUSY_TOO_LONG_RETRY when a single
-          # forward is heavy, and the noisy retries cost more than the calls saved.
-          COPY_BATCH_SIZE: "25"            # one copy call per 25 messages
+          # 10, not 100: the log shows even a 23-message forward came back
+          # WORKER_BUSY_TOO_LONG_RETRY (5xx) and burned 5 retries x 2 s. Ten ids per
+          # call still cuts API calls ~10x versus one call per message.
+          COPY_BATCH_SIZE: "10"            # one copy call per 10 messages
           COPY_BATCH_PAUSE_SECONDS: "2"    # pace between copy calls
           FLOOD_SLEEP_MAX_SECONDS: "30"    # ride out short flood waits
           FLOOD_RETRY_ATTEMPTS: "2"
