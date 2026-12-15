@@ -4386,3 +4386,59 @@ def test_copy_batch_still_reuploads_on_a_non_transient_error(
 
     assert copied == 4 and halt is None
     assert handled == {1, 2, 3, 4}
+
+
+# --- Darkflix Vault / @allhty4ku promo signatures (seen on the live sources) ---
+
+DARKFLIX_SIGNATURE = "♛ 𝐃𝐀𝐑𝐊𝐅𝐋𝐈𝐗 𝐕𝐀𝐔𝐋𝐓 • ♛"
+DARKFLIX_SIGNATURE_LINKED = "♛ 𝐃𝐀𝐑𝐊𝐅𝐋𝐈𝐗 𝐕𝐀𝐔𝐋𝐓 • (https://t.me/allhty4ku) ♛"
+
+
+def test_sanitize_strips_darkflix_vault_signature_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    monkeypatch.setenv("BLOCK_FOOTER_AD_MESSAGES", "1")
+    text = (
+        f"{DARKFLIX_SIGNATURE}\n"
+        "🎬 Only_Murders_in_the_Building_S01E03_720p.mkv\n"
+        "💾 SIZE ◈ 155.69 MB • mkv"
+    )
+    assert module._sanitize_message_text(text) == (
+        "🎬 Only_Murders_in_the_Building_S01E03_720p.mkv\n💾 SIZE ◈ 155.69 MB • mkv"
+    )
+
+
+def test_sanitize_strips_darkflix_signature_with_link(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    monkeypatch.setenv("BLOCK_FOOTER_AD_MESSAGES", "1")
+    text = f"{DARKFLIX_SIGNATURE_LINKED}\n🎬 Movie.mkv"
+    assert module._sanitize_message_text(text) == "🎬 Movie.mkv"
+
+
+def test_sanitize_strips_allhty4ku_mentions(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    monkeypatch.setenv("BLOCK_FOOTER_AD_MESSAGES", "1")
+    text = "💀 @allhty4ku\n\n🚀Eddington.2025.1080p.mkv\n💎 QUALITY: BluRay"
+    assert module._sanitize_message_text(text) == "🚀Eddington.2025.1080p.mkv\n💎 QUALITY: BluRay"
+
+    text2 = "📢 Official Network: @allhty4ku\n🎬 Film"
+    assert module._sanitize_message_text(text2) == "🎬 Film"
+
+
+def test_sanitize_keeps_legitimate_vault_mentions(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    monkeypatch.setenv("BLOCK_FOOTER_AD_MESSAGES", "1")
+    for text in (
+        "🎬 Normal Movie.mkv\n💎 QUALITY: 1080p\nCredits:- WAYNESVAULT",
+        "🖥️ Ultra HD 4K Cinema Vault ➛\n🎬 Film",
+    ):
+        assert module._sanitize_message_text(text) == text
+
+
+def test_darkflix_pure_footer_message_is_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    monkeypatch.setenv("BLOCK_FOOTER_AD_MESSAGES", "1")
+    monkeypatch.setenv("BLOCK_GENERIC_AD_WORD", "0")
+    assert module._should_skip_message_text(DARKFLIX_SIGNATURE) is True
+    assert module._should_skip_message_text(DARKFLIX_SIGNATURE_LINKED) is True
+    # a real post that merely carries the footer is still copied (footer stripped)
+    assert module._should_skip_message_text(f"{DARKFLIX_SIGNATURE}\n🎬 Movie.mkv") is False

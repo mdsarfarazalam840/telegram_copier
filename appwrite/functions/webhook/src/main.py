@@ -6,6 +6,7 @@ import os
 import re
 import time
 import traceback
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -32,12 +33,30 @@ AD_FOOTER_KEYWORD_PATTERN = re.compile(
     r"(?:backup|vault|18\s*\+|powered\s+by|movie\s*search|reQwest)",
     re.IGNORECASE,
 )
+# Promo channels that are appended to posts as a signature. Any line that
+# mentions one of these usernames (as @name or as a t.me/name link) is a footer
+# and is dropped, whatever else the line says.
+AD_PROMO_USERNAMES = ("allhty4ku",)
+AD_PROMO_USERNAME_PATTERN = re.compile(
+    r"(?:@|(?:https?://)?(?:t\.me|telegram\.me)/)(?:allhty4ku)\b",
+    re.IGNORECASE,
+)
+# Styled-unicode signatures. "♛ 𝐃𝐀𝐑𝐊𝐅𝐋𝐈𝐗 𝐕𝐀𝐔𝐋𝐓 • ♛" uses mathematical-bold
+# code points, so plain regex on "darkflix" never matched it. Matching runs on
+# NFKC-normalised text, which folds those letters back to ASCII.
+AD_SIGNATURE_PATTERN = re.compile(r"darkflix\s*vault", re.IGNORECASE)
 # Footer/promotional signature phrases always stripped from copied message text.
 FOOTER_PHRASES = (
     "𝙰𝚍𝚞𝚕𝚝 𝙱𝚊𝚌𝚔𝚞𝚙 ➥「18+ BACK-UP🔞 (https://t.me/backupx08)」",
     "𝙿𝚘𝚠𝚎𝚛e𝚍 𝙱𝚢➥@ULTRONE_BACKUP",
     "𝙼𝚘𝚟𝚒𝚎𝚜 𝚂𝚎𝚊𝚛𝚌𝚑 𝙶𝚛𝚘𝚞𝚙 ➥@ULTRON_MOVIE_REQWEST",
     "@DVDWO_BACKUP",
+    # Darkflix Vault network signatures (found on the live sources).
+    "♛ 𝐃𝐀𝐑𝐊𝐅𝐋𝐈𝐗 𝐕𝐀𝐔𝐋𝐓 • ♛",
+    "♛ 𝐃𝐀𝐑𝐊𝐅𝐋𝐈𝐗 𝐕𝐀𝐔𝐋𝐓 • (https://t.me/allhty4ku) ♛",
+    "♛ 𝐃𝐀𝐑𝐊𝐅𝐋𝐈𝐗 𝐕𝐀𝐔𝐋𝐓 ♛",
+    "💀 @allhty4ku",
+    "📢 Official Network: @allhty4ku",
 )
 IST_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 
@@ -1301,16 +1320,27 @@ def _rotated_live_source_ids(state: dict[str, Any], source_ids: tuple[int, ...])
 
 
 def _is_ad_footer_line(line: str) -> bool:
-    """True when a line is a promotional/ad footer (marketing text + Telegram link)."""
+    """True when a line is a promotional/ad footer signature.
+
+    Three ways to qualify: a known promo channel username (with or without a
+    link), a styled signature such as Darkflix Vault, or the original rule of
+    marketing keywords next to a Telegram link. Matching is done on NFKC text so
+    math-bold styling (𝐕𝐀𝐔𝐋𝐓) counts as the plain word.
+    """
     stripped = line.strip()
     if not stripped:
         return False
-    link_match = AD_FOOTER_LINK_PATTERN.search(stripped)
+    normalized = unicodedata.normalize("NFKC", stripped)
+    if AD_PROMO_USERNAME_PATTERN.search(normalized):
+        return True
+    if AD_SIGNATURE_PATTERN.search(normalized):
+        return True
+    link_match = AD_FOOTER_LINK_PATTERN.search(normalized)
     if link_match is None:
         return False
     username = link_match.group(1)
     return bool(
-        AD_FOOTER_KEYWORD_PATTERN.search(stripped)
+        AD_FOOTER_KEYWORD_PATTERN.search(normalized)
         or AD_FOOTER_KEYWORD_PATTERN.search(username)
     )
 
