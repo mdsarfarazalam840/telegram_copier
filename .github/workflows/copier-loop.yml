@@ -31,10 +31,13 @@ on:
     #   every 60 min -> ~1,440 min/month  FITS  <-- this line
     # A job that stays alive for hours costs exactly as much as the hours it runs,
     # so "one long job" does not save anything; only running less often does.
-    # This repo is PUBLIC, so Actions minutes are free and unlimited: a 50-minute
-    # job every 5 minutes costs nothing. If it ever goes private again, revert to
-    # "17 * * * *" with LOOP_MAX_SECONDS=0 or the monthly quota is blown in days.
-    - cron: "*/5 * * * *"
+    # MEASURED: GitHub never fired "*/5 * * * *" for this repo - zero scheduled
+    # runs in the 8 hours after it was registered (high-frequency crons are
+    # silently dropped under load). So the schedule is no longer how the copier
+    # stays alive: each job chains the next one through the API ("Chain the next
+    # run" step below), and this hourly cron is only a backstop that re-seeds the
+    # chain if it ever breaks. The 5-minute cadence lives inside the job.
+    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       loop_seconds:
@@ -57,6 +60,10 @@ on:
         description: "1 = IGNORE the duplicate cursor and re-copy the window. Test only - causes duplicates."
         required: false
         default: ""
+
+permissions:
+  contents: read
+  actions: write   # "Chain the next run" dispatches this workflow via the API
 
 # Never let two runs hold the same Telegram session at once.
 concurrency:
@@ -122,10 +129,31 @@ jobs:
           ENABLE_CURSOR_GATE: "1"
           # --- loop control ---
           LOOP_INTERVAL_SECONDS: "300"
-          # The cadence lives inside the job, not in the cron: one scheduled job
-          # polls every LOOP_INTERVAL_SECONDS for 50 minutes, and the */5 cron only
-          # hands off to the next job. GitHub's scheduler is best effort (it can
-          # lag 10-30 min), so a short one-pass job would silently drop the cadence.
-          # Pass loop_seconds=0 on a manual dispatch for a single pass.
-          LOOP_MAX_SECONDS: ${{ github.event.inputs.loop_seconds || '3000' }}
+          # The cadence lives inside the job: poll every LOOP_INTERVAL_SECONDS for
+          # up to 5 hours (GitHub kills a job at 6h), then the chain step below
+          # starts the next job. Pass loop_seconds=0 on a manual dispatch for a
+          # single pass; the chain still re-arms afterwards.
+          LOOP_MAX_SECONDS: ${{ github.event.inputs.loop_seconds || '18000' }}
         run: python run_loop_local.py --loop
+
+      - name: Chain the next run
+        # Runs even when the copy step failed: a transient Telegram/API error must
+        # not stop the pipeline. GitHub's scheduler is unreliable here (0 scheduled
+        # runs in 8h on a */5 cron), so the chain - not the cron - keeps it live.
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          CHAIN_SECONDS: "18000"
+        run: |
+          set -uo pipefail
+          # If the hourly cron (or an earlier chain step) already queued a run,
+          # do not stack another one - the concurrency group would drop it anyway.
+          others=$(gh api "repos/$REPO/actions/workflows/copier-loop.yml/runs?per_page=20"             --jq "[.workflow_runs[] | select(.id != ($RUN_ID|tonumber))
+                   | select(.status == \"queued\" or .status == \"in_progress\")] | length" 2>/dev/null || echo 0)
+          if [ "${others:-0}" -gt 0 ]; then
+            echo "another copier run is queued or running ($others) - not chaining"
+            exit 0
+          fi
+          gh api -X POST "repos/$REPO/actions/workflows/copier-loop.yml/dispatches"             -f ref=main -f "inputs[loop_seconds]=$CHAIN_SECONDS"             && echo "chained the next run (${CHAIN_SECONDS}s)"
