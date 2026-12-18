@@ -20,24 +20,11 @@
 name: Copier loop
 
 on:
-  schedule:
-    # HOURLY, at :17 to dodge GitHub's busiest minute.
-    #
-    # Why not more often, or a longer job? Actions bills per minute of wall clock on
-    # private repos, and the Free plan gives 2,000 min/month (~67 min/day):
-    #   every 5 min  -> 12,960 min/month  OVER (billed)
-    #   every 15 min ->  4,320 min/month  OVER
-    #   every 30 min ->  2,160 min/month  OVER
-    #   every 60 min -> ~1,440 min/month  FITS  <-- this line
-    # A job that stays alive for hours costs exactly as much as the hours it runs,
-    # so "one long job" does not save anything; only running less often does.
-    # MEASURED: GitHub never fired "*/5 * * * *" for this repo - zero scheduled
-    # runs in the 8 hours after it was registered (high-frequency crons are
-    # silently dropped under load). So the schedule is no longer how the copier
-    # stays alive: each job chains the next one through the API ("Chain the next
-    # run" step below), and this hourly cron is only a backstop that re-seeds the
-    # chain if it ever breaks. The 5-minute cadence lives inside the job.
-    - cron: "17 * * * *"
+  # No cron on purpose. An hourly schedule fired while the 5-hour job was still
+  # running, so GitHub queued it as a "pending" run that sat there for hours and
+  # duplicated the chain. The chain is the only trigger now: each finished job
+  # dispatches the next one ("Chain the next run" step below), so exactly one
+  # copier runs and the next only appears after the current one completes.
   workflow_dispatch:
     inputs:
       loop_seconds:

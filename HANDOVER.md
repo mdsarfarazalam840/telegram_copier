@@ -395,7 +395,7 @@ Then in `.github/workflows/copier-loop.yml`:
 - `concurrency: copier-session` (no cancel) keeps exactly one copier active; the
   chain step skips dispatching when a run is already queued or in progress, so
   the chain never stacks.
-- The hourly `17 * * * *` cron is only a **backstop** that re-seeds a broken chain.
+- There is **no cron** anymore: an hourly schedule fired while the 5-hour job was running and GitHub queued it as a `pending` run (visible for hours, duplicated the chain). The chain step is the only trigger: each finished job dispatches the next, so exactly one copier runs and its successor appears only after it completes. To re-seed after a break, dispatch manually (`gh workflow run copier-loop.yml`).
 - A manual dispatch defaults to `loop_seconds=0` (single pass) and still re-arms
   the chain afterwards.
 - Measured API cost on the live account, 16 sources, one idle pass: **13 RPC calls**
