@@ -1,0 +1,73 @@
+# Safety net for the Copier loop.
+#
+# The copier keeps itself alive by chaining the next run from the previous one
+# (see "Chain the next run" in copier-loop.yml). That chain is the only trigger,
+# so nothing sits in GitHub's pending queue while a 5-hour job is running.
+#
+# This watchdog is the backstop: if the chain ever breaks (a dispatch failure, a
+# cancelled job, a repo/runner problem) the copier would stay idle until someone
+# notices. Every hour this tiny job checks whether any copier run is in progress
+# or queued, and only if there is none does it start one. It lives in its own
+# workflow with NO concurrency group, so it never queues behind the copier.
+name: Copier watchdog
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write   # read copier run state, enable the workflow, dispatch a run
+  contents: read
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Restart the copier only if it is idle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          CHAIN_SECONDS: "18000"
+        run: |
+          set -uo pipefail
+          WF="repos/$REPO/actions/workflows/copier-loop.yml"
+
+          state=$(gh api "$WF" --jq '.state')
+          active=$(gh api "$WF/runs?per_page=20" \
+            --jq '[.workflow_runs[] | select(.status == "in_progress" or .status == "queued")] | length')
+          echo "copier-loop state=$state active_runs=$active"
+
+          if [ "${active:-0}" -gt 0 ]; then
+            echo "copier is running or queued - leaving it alone"
+            exit 0
+          fi
+
+          # A run that finished in the last 3 minutes may still be dispatching its
+          # successor (the chain step is the last step of the job). Give it a beat
+          # instead of racing it and creating a pending duplicate.
+          just_finished=$(gh api "$WF/runs?per_page=10" --jq '
+            [.workflow_runs[] | select(.status == "completed")]
+            | sort_by(.updated_at) | reverse | .[0]
+            | select((now - (.updated_at | fromdateiso8601)) < 180)
+            | .conclusion' 2>/dev/null || true)
+          if [ "${just_finished:-}" = "success" ]; then
+            echo "a copier run just finished - its chain step owns the next run"
+            exit 0
+          fi
+
+          # Respect a deliberate shutdown, but recover from GitHub's 60-day
+          # inactivity auto-disable of scheduled workflows.
+          if [ "$state" = "disabled_inactivity" ]; then
+            echo "copier workflow was auto-disabled for inactivity - enabling it"
+            gh api -X PUT "$WF/enable"
+          elif [ "$state" != "active" ]; then
+            echo "copier workflow is $state (turned off on purpose) - not starting it"
+            exit 0
+          fi
+
+          echo "copier is idle - starting a new run"
+          gh api -X POST "$WF/dispatches" \
+            -f ref=main -f "inputs[loop_seconds]=$CHAIN_SECONDS"
+          echo "started, ${CHAIN_SECONDS}s chain"
