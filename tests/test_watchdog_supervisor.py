@@ -1,0 +1,115 @@
+"""Tests for the copier watchdog decision logic (pure, no network)."""
+
+from __future__ import annotations
+
+import importlib.util
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def load_supervisor():
+    spec = importlib.util.spec_from_file_location("_watchdog_supervisor", ROOT / "watchdog_supervisor.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+NOW = datetime(2026, 12, 19, 18, 0, 0, tzinfo=timezone.utc)
+
+
+def _z(dt: datetime) -> str:
+    return dt.isoformat().replace("+00:00", "Z")
+
+
+def run(status: str, *, run_id: int, minutes_ago: float, started_minutes_ago: float | None = None,
+        conclusion: str | None = None) -> dict:
+    stamp = _z(NOW - timedelta(minutes=minutes_ago))
+    entry = {"id": run_id, "status": status, "created_at": stamp, "updated_at": stamp}
+    if started_minutes_ago is not None:
+        entry["run_started_at"] = _z(NOW - timedelta(minutes=started_minutes_ago))
+    if conclusion:
+        entry["conclusion"] = conclusion
+    return entry
+
+
+def test_running_copier_is_left_alone() -> None:
+    module = load_supervisor()
+    decision = module.evaluate([run("in_progress", run_id=1, minutes_ago=30, started_minutes_ago=30)], NOW)
+    assert decision["status"] == "RUNNING"
+    assert decision["dispatch"] is False
+    assert decision["cancel_ids"] == []
+
+
+def test_queued_successor_is_left_alone() -> None:
+    module = load_supervisor()
+    runs = [
+        run("completed", run_id=1, minutes_ago=31, conclusion="success"),
+        run("queued", run_id=2, minutes_ago=0.1),
+    ]
+    decision = module.evaluate(runs, NOW)
+    assert decision["status"] == "QUEUED"
+    assert decision["dispatch"] is False
+
+
+def test_just_finished_run_gets_a_grace_period() -> None:
+    module = load_supervisor()
+    runs = [run("completed", run_id=1, minutes_ago=0.2, conclusion="success")]  # 12s ago
+    decision = module.evaluate(runs, NOW, grace_seconds=45)
+    assert decision["status"] == "JUST_DONE"
+    assert decision["dispatch"] is False
+
+
+def test_stale_copier_is_dispatched() -> None:
+    module = load_supervisor()
+    runs = [run("completed", run_id=1, minutes_ago=9, conclusion="success")]
+    decision = module.evaluate(runs, NOW)
+    assert decision["status"] == "STALE"
+    assert decision["dispatch"] is True
+    assert "9.0 min ago" in decision["detail"]
+
+
+def test_no_runs_ever_dispatches() -> None:
+    module = load_supervisor()
+    decision = module.evaluate([], NOW)
+    assert decision["status"] == "STALE"
+    assert decision["dispatch"] is True
+
+
+def test_hung_run_is_cancelled_not_dispatched() -> None:
+    module = load_supervisor()
+    runs = [run("in_progress", run_id=7, minutes_ago=400, started_minutes_ago=400)]
+    decision = module.evaluate(runs, NOW, stale_run_seconds=330 * 60)
+    assert decision["status"] == "HUNG"
+    assert decision["dispatch"] is False
+    assert decision["cancel_ids"] == [7]
+
+
+def test_normal_five_hour_run_is_not_treated_as_hung() -> None:
+    module = load_supervisor()
+    runs = [run("in_progress", run_id=7, minutes_ago=299, started_minutes_ago=299)]
+    decision = module.evaluate(runs, NOW, stale_run_seconds=330 * 60)
+    assert decision["status"] == "RUNNING"
+
+
+def test_stuck_queued_run_is_cancelled() -> None:
+    module = load_supervisor()
+    runs = [run("queued", run_id=9, minutes_ago=40)]
+    decision = module.evaluate(runs, NOW, stuck_queued_seconds=15 * 60)
+    assert decision["status"] == "STUCK"
+    assert decision["cancel_ids"] == [9]
+    assert decision["dispatch"] is False
+
+
+def test_duplicate_queued_runs_keep_only_the_oldest() -> None:
+    module = load_supervisor()
+    runs = [
+        run("queued", run_id=11, minutes_ago=2),
+        run("queued", run_id=12, minutes_ago=1),
+    ]
+    decision = module.evaluate(runs, NOW)
+    assert decision["status"] == "QUEUED"
+    assert decision["cancel_ids"] == [12]
+    assert decision["dispatch"] is False

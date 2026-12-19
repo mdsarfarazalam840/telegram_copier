@@ -1,73 +1,71 @@
-# Safety net for the Copier loop.
+# Supervisor for the Copier loop.
 #
-# The copier keeps itself alive by chaining the next run from the previous one
-# (see "Chain the next run" in copier-loop.yml). That chain is the only trigger,
-# so nothing sits in GitHub's pending queue while a 5-hour job is running.
+# The copier keeps itself alive by chaining the next run from the previous one.
+# This watchdog is the safety net and it is deliberately accurate:
 #
-# This watchdog is the backstop: if the chain ever breaks (a dispatch failure, a
-# cancelled job, a repo/runner problem) the copier would stay idle until someone
-# notices. Every hour this tiny job checks whether any copier run is in progress
-# or queued, and only if there is none does it start one. It lives in its own
-# workflow with NO concurrency group, so it never queues behind the copier.
+#   * it runs as a 5-hour job that re-checks the copier EVERY 60 SECONDS, so a
+#     copier that finished without handing off its chain, a hung run, or a stuck
+#     queued run is fixed within a minute - not within an hour of cron jitter;
+#   * it does NOT use workflow_run for that: GitHub suppresses workflow_run when
+#     the upstream run was dispatched with GITHUB_TOKEN (measured in this repo);
+#   * it classifies the copier state as RUNNING / QUEUED / JUST_DONE / HUNG /
+#     STUCK / STALE and only acts on the last three (cancel or dispatch);
+#   * the 3-hourly cron plus the chain step are just re-seeds, and the concurrency
+#     group uses cancel-in-progress so a re-seed REPLACES the running supervisor
+#     instead of sitting behind it in a pending queue.
 name: Copier watchdog
 
 on:
   schedule:
-    - cron: "23 * * * *"
+    - cron: "23 */3 * * *"
   workflow_dispatch:
+    inputs:
+      loop_minutes:
+        description: "How long to supervise this job (minutes). 0 = a single check."
+        required: false
+        default: "300"
 
 permissions:
-  actions: write   # read copier run state, enable the workflow, dispatch a run
-  contents: read
+  actions: write   # read copier state, cancel a hung run, dispatch a new one
+  contents: read   # checkout watchdog_supervisor.py
+
+concurrency:
+  group: copier-watchdog
+  cancel-in-progress: true   # replace the old supervisor, never queue behind it
 
 jobs:
   watchdog:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 355
     steps:
-      - name: Restart the copier only if it is idle
+      - uses: actions/checkout@v4
+
+      - name: Supervise the copier
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          CHECK_INTERVAL_SECONDS: "60"
           CHAIN_SECONDS: "18000"
+          STALE_RUN_MINUTES: "330"    # copier loop is 300 min; a run older than this is hung
+          STUCK_QUEUED_MINUTES: "15"  # queued this long with nothing running = stuck
+          GRACE_SECONDS: "45"         # let a just-finished run dispatch its own successor
+          LOOP_MINUTES: ${{ github.event.inputs.loop_minutes || '300' }}
+        run: python3 watchdog_supervisor.py
+
+      - name: Chain the next watchdog
+        # Run on success or failure, but NOT when cancelled: this workflow uses
+        # cancel-in-progress, so a cancelled run that chained anyway would cancel
+        # its successor, which would chain again - an endless ping-pong.
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
           set -uo pipefail
-          WF="repos/$REPO/actions/workflows/copier-loop.yml"
-
-          state=$(gh api "$WF" --jq '.state')
-          active=$(gh api "$WF/runs?per_page=20" \
-            --jq '[.workflow_runs[] | select(.status == "in_progress" or .status == "queued")] | length')
-          echo "copier-loop state=$state active_runs=$active"
-
-          if [ "${active:-0}" -gt 0 ]; then
-            echo "copier is running or queued - leaving it alone"
-            exit 0
+          if gh api -X POST "repos/$REPO/actions/workflows/copier-watchdog.yml/dispatches" \
+               -f ref=main -f "inputs[loop_minutes]=300"; then
+            echo "chained the next watchdog (300 min)"
+          else
+            echo "::error::could not chain the next watchdog - the 3-hourly cron will re-seed it"
+            exit 1
           fi
-
-          # A run that finished in the last 3 minutes may still be dispatching its
-          # successor (the chain step is the last step of the job). Give it a beat
-          # instead of racing it and creating a pending duplicate.
-          just_finished=$(gh api "$WF/runs?per_page=10" --jq '
-            [.workflow_runs[] | select(.status == "completed")]
-            | sort_by(.updated_at) | reverse | .[0]
-            | select((now - (.updated_at | fromdateiso8601)) < 180)
-            | .conclusion' 2>/dev/null || true)
-          if [ "${just_finished:-}" = "success" ]; then
-            echo "a copier run just finished - its chain step owns the next run"
-            exit 0
-          fi
-
-          # Respect a deliberate shutdown, but recover from GitHub's 60-day
-          # inactivity auto-disable of scheduled workflows.
-          if [ "$state" = "disabled_inactivity" ]; then
-            echo "copier workflow was auto-disabled for inactivity - enabling it"
-            gh api -X PUT "$WF/enable"
-          elif [ "$state" != "active" ]; then
-            echo "copier workflow is $state (turned off on purpose) - not starting it"
-            exit 0
-          fi
-
-          echo "copier is idle - starting a new run"
-          gh api -X POST "$WF/dispatches" \
-            -f ref=main -f "inputs[loop_seconds]=$CHAIN_SECONDS"
-          echo "started, ${CHAIN_SECONDS}s chain"

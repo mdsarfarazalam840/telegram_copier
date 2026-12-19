@@ -395,7 +395,17 @@ Then in `.github/workflows/copier-loop.yml`:
 - `concurrency: copier-session` (no cancel) keeps exactly one copier active; the
   chain step skips dispatching when a run is already queued or in progress, so
   the chain never stacks.
-- A separate **watchdog** workflow (`.github/workflows/copier-watchdog.yml`, hourly at `:23`)
+- The **watchdog** (`copier-watchdog.yml` + `watchdog_supervisor.py`) is the safety net and
+  runs as a 5-hour supervisor that re-checks the copier every 60 s (`CHECK_INTERVAL_SECONDS`),
+  so a missing chain handoff is fixed within a minute instead of waiting for cron jitter.
+  It classifies the copier as RUNNING / QUEUED / JUST_DONE / HUNG (in_progress >330 min ->
+  cancel) / STUCK (queued >15 min -> cancel) / STALE (nothing active -> dispatch), plus
+  disabled_inactivity (re-enable) vs disabled_manually (leave alone). It does NOT use
+  `workflow_run`: measured in this repo, GitHub suppresses workflow_run for runs dispatched
+  with GITHUB_TOKEN. The 3-hourly `:23` cron and the watchdog's own chain step only re-seed
+  it; `concurrency: copier-watchdog` with `cancel-in-progress: true` replaces the running
+  supervisor instead of queuing behind it, and its chain step uses `!cancelled()` so a
+  replaced run never chains (that would ping-pong).
   is the backstop: it has no concurrency group, checks whether any copier run is
   `in_progress`/`queued`, and only when there is none does it dispatch a new one. It also
   re-enables the copier workflow if GitHub auto-disabled it for inactivity, and leaves it
