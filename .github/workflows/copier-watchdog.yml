@@ -9,15 +9,19 @@
 #   * it does NOT use workflow_run for that: GitHub suppresses workflow_run when
 #     the upstream run was dispatched with GITHUB_TOKEN (measured in this repo);
 #   * it classifies the copier state as RUNNING / QUEUED / JUST_DONE / HUNG /
-#     STUCK / STALE and only acts on the last three (cancel or dispatch);
-#   * the 3-hourly cron plus the chain step are just re-seeds, and the concurrency
-#     group uses cancel-in-progress so a re-seed REPLACES the running supervisor
-#     instead of sitting behind it in a pending queue.
+#     STUCK / STALE and only acts on the last three (cancel or dispatch).
+#
+# There is NO cron: a cron firing during the 5-hour run cancelled the running
+# supervisor every 3 hours (cancel-in-progress) and filled the history with
+# "cancelled" runs. Instead:
+#   * at the end of its 5-hour budget the supervisor chains the next one;
+#   * the copier's own chain step starts a supervisor if none is alive, so the
+#     two keep each other alive.
+# cancel-in-progress is false: the hand-off waits a few seconds for the previous
+# supervisor to finish instead of cancelling it, so a clean run ends as "success".
 name: Copier watchdog
 
 on:
-  schedule:
-    - cron: "23 */3 * * *"
   workflow_dispatch:
     inputs:
       loop_minutes:
@@ -31,7 +35,7 @@ permissions:
 
 concurrency:
   group: copier-watchdog
-  cancel-in-progress: true   # replace the old supervisor, never queue behind it
+  cancel-in-progress: false   # never cancel a healthy supervisor; hand off cleanly
 
 jobs:
   watchdog:
@@ -53,19 +57,28 @@ jobs:
         run: python3 watchdog_supervisor.py
 
       - name: Chain the next watchdog
-        # Run on success or failure, but NOT when cancelled: this workflow uses
-        # cancel-in-progress, so a cancelled run that chained anyway would cancel
-        # its successor, which would chain again - an endless ping-pong.
+        # Run on success or failure, but NOT when cancelled: a cancelled run must
+        # not start another one (that is what produced cancellation chains).
         if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           set -uo pipefail
+          # Do not stack supervisors: if one is already queued or running (the
+          # copier's chain step may have started one), leave it alone.
+          others=$(gh api "repos/$REPO/actions/workflows/copier-watchdog.yml/runs?per_page=10" \
+            --jq "[.workflow_runs[] | select(.id != ($RUN_ID|tonumber))
+                   | select(.status == \"queued\" or .status == \"in_progress\")] | length" 2>/dev/null || echo 0)
+          if [ "${others:-0}" -gt 0 ]; then
+            echo "another watchdog run is queued or running ($others) - not chaining"
+            exit 0
+          fi
           if gh api -X POST "repos/$REPO/actions/workflows/copier-watchdog.yml/dispatches" \
                -f ref=main -f "inputs[loop_minutes]=300"; then
             echo "chained the next watchdog (300 min)"
           else
-            echo "::error::could not chain the next watchdog - the 3-hourly cron will re-seed it"
+            echo "::error::could not chain the next watchdog - the copier's chain step re-seeds it"
             exit 1
           fi

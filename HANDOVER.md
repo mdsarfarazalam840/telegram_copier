@@ -402,14 +402,13 @@ Then in `.github/workflows/copier-loop.yml`:
   cancel) / STUCK (queued >15 min -> cancel) / STALE (nothing active -> dispatch), plus
   disabled_inactivity (re-enable) vs disabled_manually (leave alone). It does NOT use
   `workflow_run`: measured in this repo, GitHub suppresses workflow_run for runs dispatched
-  with GITHUB_TOKEN. The 3-hourly `:23` cron and the watchdog's own chain step only re-seed
-  it; `concurrency: copier-watchdog` with `cancel-in-progress: true` replaces the running
-  supervisor instead of queuing behind it, and its chain step uses `!cancelled()` so a
-  replaced run never chains (that would ping-pong).
-  is the backstop: it has no concurrency group, checks whether any copier run is
-  `in_progress`/`queued`, and only when there is none does it dispatch a new one. It also
-  re-enables the copier workflow if GitHub auto-disabled it for inactivity, and leaves it
-  alone when it was disabled manually. It never creates a pending copier run.
+  with GITHUB_TOKEN. There is **no cron**: a cron firing during the 5-hour run cancelled the
+  running supervisor every 3 h (`cancel-in-progress: true`) and filled the history with
+  `cancelled` runs. Instead the supervisor chains the next one when its 5 h budget ends
+  (`watchdog done: checks=301` is the normal finishing line), the copier's chain step starts
+  a watchdog if none is alive (mutual keep-alive), `cancel-in-progress` is **false** so the
+  hand-off waits a few seconds instead of cancelling, and the chain step is `!cancelled()`
+  so a cancelled run never starts another.
 - There is **no cron** anymore: an hourly schedule fired while the 5-hour job was running and GitHub queued it as a `pending` run (visible for hours, duplicated the chain). The chain step is the only trigger: each finished job dispatches the next, so exactly one copier runs and its successor appears only after it completes. To re-seed after a break, dispatch manually (`gh workflow run copier-loop.yml`).
 - A manual dispatch defaults to `loop_seconds=0` (single pass) and still re-arms
   the chain afterwards.

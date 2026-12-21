@@ -142,19 +142,30 @@ jobs:
           CHAIN_SECONDS: "18000"
         run: |
           set -uo pipefail
-          # If the hourly cron (or an earlier chain step) already queued a run,
-          # do not stack another one - the concurrency group would drop it anyway.
+          failed=0
+          # If an earlier chain step already queued a run, do not stack another
+          # one - the concurrency group would drop it anyway.
           others=$(gh api "repos/$REPO/actions/workflows/copier-loop.yml/runs?per_page=20"             --jq "[.workflow_runs[] | select(.id != ($RUN_ID|tonumber))
                    | select(.status == \"queued\" or .status == \"in_progress\")] | length" 2>/dev/null || echo 0)
           if [ "${others:-0}" -gt 0 ]; then
             echo "another copier run is queued or running ($others) - not chaining"
-            exit 0
-          fi
-          if gh api -X POST "repos/$REPO/actions/workflows/copier-loop.yml/dispatches"                -f ref=main -f "inputs[loop_seconds]=$CHAIN_SECONDS"; then
+          elif gh api -X POST "repos/$REPO/actions/workflows/copier-loop.yml/dispatches"                -f ref=main -f "inputs[loop_seconds]=$CHAIN_SECONDS"; then
             echo "chained the next run (${CHAIN_SECONDS}s)"
           else
             # Visible on purpose: a silent chain break would look like "the copier
-            # is idle" with a green tick. Red here, and the hourly cron re-seeds.
-            echo "::error::could not chain the next run - the hourly cron will re-seed the chain"
-            exit 1
+            # is idle" with a green tick. The watchdog supervisor re-seeds it.
+            echo "::error::could not chain the next run - the watchdog supervisor will re-seed it"
+            failed=1
           fi
+
+          # The watchdog is what restarts the copier if its chain ever breaks, so
+          # the copier returns the favour: the watchdog has no cron either, and if
+          # no supervisor is alive this starts one (no-op while one is running).
+          watchdog_active=$(gh api "repos/$REPO/actions/workflows/copier-watchdog.yml/runs?per_page=10"             --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress")] | length' 2>/dev/null || echo 0)
+          if [ "${watchdog_active:-0}" -eq 0 ]; then
+            echo "watchdog supervisor is not running - starting one"
+            gh api -X POST "repos/$REPO/actions/workflows/copier-watchdog.yml/dispatches"                 -f ref=main -f "inputs[loop_minutes]=300"                 || echo "::warning::could not start the watchdog supervisor"
+          else
+            echo "watchdog supervisor is alive ($watchdog_active)"
+          fi
+          exit "$failed"
