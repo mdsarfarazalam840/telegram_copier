@@ -4652,6 +4652,23 @@ async def _repost_messages_without_forward(
     return copied, skipped, tuple(processed)
 
 
+def _stop_update_loop(client: Any) -> None:
+    """Cancel Telethon's background update loop (best effort).
+
+    The copier polls with iter_messages and registers no event handlers, so the
+    update loop is dead weight - and a crash source: when Telegram sends an
+    object newer than Telethon's TL schema, the loop raises TypeNotFoundError,
+    disconnects the client and cancels whatever request was in flight.
+    """
+    handle = getattr(client, "_updates_handle", None)
+    cancel = getattr(handle, "cancel", None)
+    if callable(cancel):
+        try:
+            cancel()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 async def _run_once(settings: AppwriteSettings) -> dict[str, Any]:
     try:
         from telethon import TelegramClient
@@ -4663,7 +4680,18 @@ async def _run_once(settings: AppwriteSettings) -> dict[str, Any]:
             "Verify function build/deploy installed requirements.txt correctly."
         ) from exc
 
-    client = TelegramClient(StringSession(settings.session_string), settings.api_id, settings.api_hash)
+    # This copier only polls (iter_messages) and never handles Telegram updates.
+    # Trading the update stream off removes a whole crash class: Telethon's
+    # background update loop parses everything Telegram pushes, and an object
+    # newer than the bundled TL schema raises TypeNotFoundError -> Telethon
+    # disconnects, cancelling the in-flight request (CancelledError), which killed
+    # a whole 5-hour run.
+    client = TelegramClient(
+        StringSession(settings.session_string),
+        settings.api_id,
+        settings.api_hash,
+        receive_updates=False,
+    )
     try:
         await client.connect()
     except AuthKeyDuplicatedError as exc:
@@ -4672,6 +4700,7 @@ async def _run_once(settings: AppwriteSettings) -> dict[str, Any]:
             "Generate a NEW session string and set it in Appwrite. "
             "Ensure the same session is not used from multiple IPs/runtimes."
         ) from exc
+    _stop_update_loop(client)
     try:
         if not await client.is_user_authorized():
             raise RuntimeError("SESSION_STRING is not authorized. Create a valid user session string first.")
@@ -4688,6 +4717,19 @@ async def _run_once(settings: AppwriteSettings) -> dict[str, Any]:
             or ""
         )[:120]
         return result
+    except asyncio.CancelledError as exc:
+        # Telethon disconnects when it cannot parse an update and cancels the
+        # pending request, which surfaces here as CancelledError. It is not a real
+        # cancellation of this task: surface it as a normal failed pass so the
+        # loop simply retries with a fresh client.
+        updates_error = getattr(client, "_updates_error", None)
+        if updates_error is not None:
+            raise RuntimeError(
+                "Telegram update stream could not be parsed "
+                f"({type(updates_error).__name__}: {updates_error}); the client "
+                "disconnected mid-pass, retrying with a fresh client."
+            ) from updates_error
+        raise
     finally:
         await client.disconnect()
 

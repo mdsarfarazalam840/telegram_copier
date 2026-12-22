@@ -4474,3 +4474,138 @@ def test_sanitize_strips_darkflix_and_darkvipown_together(
     assert module._sanitize_message_text(text) == (
         "🎬 Ghosts_2021_S02E09.mkv\n╚══════════════════════╝"
     )
+
+
+# --- crash fix: Telethon's update loop is switched off and its disconnect
+#     (unknown TL constructor) no longer kills the whole 5-hour run ------------
+
+
+def _run_once_settings(module):
+    return module.AppwriteSettings(
+        api_id=1,
+        api_hash="x",
+        session_string="y",
+        source_channel_ids=(-1001,),
+        destination_channel_id=-2002,
+        limit_per_source=50,
+        lookback_minutes=10,
+    )
+
+
+class _FakeClient:
+    def __init__(self, *args, **kwargs):
+        self.kwargs = kwargs
+        self._updates_handle = SimpleNamespace(cancelled=False, cancel=lambda: None)
+        self._updates_error = None
+
+    async def connect(self):
+        return None
+
+    async def is_user_authorized(self):
+        return True
+
+    async def disconnect(self):
+        return None
+
+
+def test_stop_update_loop_cancels_the_handle() -> None:
+    module = load_module()
+    flag = {"cancelled": False}
+    client = SimpleNamespace(
+        _updates_handle=SimpleNamespace(cancel=lambda: flag.__setitem__("cancelled", True))
+    )
+    module._stop_update_loop(client)
+    assert flag["cancelled"] is True
+    # a client without the attribute (or a stub) must not raise
+    module._stop_update_loop(SimpleNamespace())
+    module._stop_update_loop(SimpleNamespace(_updates_handle=None))
+
+
+def test_run_once_turns_telegram_updates_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    import telethon
+    import telethon.sessions
+
+    module = load_module()
+    captured: dict = {}
+
+    class CapturingClient(_FakeClient):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            captured.update(kwargs)
+
+    monkeypatch.setattr(telethon, "TelegramClient", CapturingClient)
+    monkeypatch.setattr(telethon.sessions, "StringSession", lambda value: value)
+    monkeypatch.setattr(
+        module,
+        "_verify_destination_peer",
+        AsyncMock(return_value=SimpleNamespace(title="dest")),
+    )
+    monkeypatch.setattr(module, "_canonical_peer_id", lambda peer: -2002)
+    monkeypatch.setattr(module, "_copy_source_messages", AsyncMock(return_value={"copied": 0}))
+
+    result = asyncio.run(module._run_once(_run_once_settings(module)))
+    assert result["copied"] == 0
+    assert captured.get("receive_updates") is False
+
+
+def test_run_once_converts_unparsable_update_disconnect_to_a_failed_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Telethon disconnects on TypeNotFoundError; that must not kill the loop."""
+    import telethon
+    import telethon.sessions
+
+    module = load_module()
+    errors = []
+
+    class CancellingClient(_FakeClient):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._updates_error = RuntimeError("Could not find a matching Constructor ID")
+
+        async def is_user_authorized(self):
+            return True
+
+    async def fake_sources(client, settings):  # noqa: ANN001
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(telethon, "TelegramClient", CancellingClient)
+    monkeypatch.setattr(telethon.sessions, "StringSession", lambda value: value)
+    monkeypatch.setattr(
+        module,
+        "_verify_destination_peer",
+        AsyncMock(return_value=SimpleNamespace(title="dest")),
+    )
+    monkeypatch.setattr(module, "_canonical_peer_id", lambda peer: -2002)
+    monkeypatch.setattr(module, "_copy_source_messages", fake_sources)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        asyncio.run(module._run_once(_run_once_settings(module)))
+    errors.append(str(excinfo.value))
+    assert "update stream could not be parsed" in errors[0]
+
+
+def test_run_once_lets_a_real_cancellation_through(monkeypatch: pytest.MonkeyPatch) -> None:
+    import telethon
+    import telethon.sessions
+
+    module = load_module()
+
+    class PlainClient(_FakeClient):
+        pass
+
+    async def fake_sources(client, settings):  # noqa: ANN001
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(telethon, "TelegramClient", PlainClient)
+    monkeypatch.setattr(telethon.sessions, "StringSession", lambda value: value)
+    monkeypatch.setattr(
+        module,
+        "_verify_destination_peer",
+        AsyncMock(return_value=SimpleNamespace(title="dest")),
+    )
+    monkeypatch.setattr(module, "_canonical_peer_id", lambda peer: -2002)
+    monkeypatch.setattr(module, "_copy_source_messages", fake_sources)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(module._run_once(_run_once_settings(module)))
