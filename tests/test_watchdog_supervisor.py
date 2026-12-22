@@ -113,3 +113,86 @@ def test_duplicate_queued_runs_keep_only_the_oldest() -> None:
     assert decision["status"] == "QUEUED"
     assert decision["cancel_ids"] == [12]
     assert decision["dispatch"] is False
+
+
+# --- the gh CLI bug: every mutation must carry the "api" subcommand -----------
+
+
+class _FakeProc:
+    returncode = 0
+    stdout = ""
+    stderr = ""
+
+
+def test_gh_api_refuses_a_command_without_the_api_subcommand() -> None:
+    """Regression: `gh -X POST repos/...` failed with 'unknown command' for a day."""
+    module = load_supervisor()
+    ok, err = module.gh_api(["-X", "POST", "repos/o/r/actions/workflows/copier-loop.yml/dispatches"])
+    assert ok is False
+    assert "api" in err
+
+
+def test_dispatch_copier_passes_the_api_subcommand(monkeypatch) -> None:
+    module = load_supervisor()
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):  # noqa: ANN001, ANN003
+        calls.append(list(cmd))
+        proc = _FakeProc()
+        proc.stdout = "" if "dispatches" in " ".join(cmd) else "{}"
+        return proc
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+
+    sup = module.Supervisor("o/r")
+    # stop the verification poll right after the first check
+    monkeypatch.setattr(sup, "fetch_runs", lambda: [{"status": "queued", "id": 1}])
+    assert sup.dispatch_copier(18000) is True
+
+    assert calls, "dispatch must call gh"
+    assert calls[0][:2] == ["gh", "api"], calls[0]
+    assert "dispatches" in " ".join(calls[0])
+    assert "inputs[loop_seconds]=18000" in calls[0]
+
+
+def test_cancel_and_enable_pass_the_api_subcommand(monkeypatch) -> None:
+    module = load_supervisor()
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):  # noqa: ANN001, ANN003
+        calls.append(list(cmd))
+        return _FakeProc()
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+
+    sup = module.Supervisor("o/r")
+    assert sup.cancel(123) is True
+    ok, _ = module.gh_api(["api", "-X", "PUT", f"{sup.copier}/enable"])
+    assert ok is True
+
+    assert all(c[:2] == ["gh", "api"] for c in calls), calls
+    assert any("/runs/123/cancel" in " ".join(c) for c in calls)
+    assert any(c[-1].endswith("/enable") for c in calls)
+
+
+def test_check_workflow_state_re_enables_only_inactivity_disabled(monkeypatch) -> None:
+    module = load_supervisor()
+    dispatched: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):  # noqa: ANN001, ANN003
+        joined = " ".join(cmd)
+        if joined.endswith("/enable") or "PUT" in cmd:
+            dispatched.append(list(cmd))
+            return _FakeProc()
+        proc = _FakeProc()
+        if "/runs" in joined:
+            proc.stdout = "{}"
+        else:
+            proc.stdout = '{"state": "disabled_inactivity"}'
+        return proc
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    sup = module.Supervisor("o/r")
+    state = sup.check_workflow_state()
+    assert state == "active"
+    assert dispatched and dispatched[0][:2] == ["gh", "api"]

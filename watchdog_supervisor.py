@@ -163,7 +163,15 @@ def evaluate(
 
 
 def gh_api(args: list[str], timeout: int = 60) -> tuple[bool, str]:
-    """Call the gh CLI. Returns (ok, stdout_or_error)."""
+    """Call `gh api ...`. Returns (ok, stdout_or_error).
+
+    `args` MUST start with "api". Without it the gh CLI reads the endpoint as a
+    command name and fails with `unknown command "repos/..."` - that exact bug
+    left the watchdog unable to dispatch for a day, so it is now impossible to
+    call this helper without the subcommand.
+    """
+    if not args or args[0] != "api":
+        return False, f"internal error: gh_api requires the 'api' subcommand, got {args[:2]!r}"
     try:
         proc = subprocess.run(
             ["gh", *args],
@@ -203,7 +211,7 @@ class Supervisor:
         state = str((data or {}).get("state") or "unknown")
         if state == "disabled_inactivity":
             print(f"  copier workflow was auto-disabled for inactivity - enabling it", flush=True)
-            ok, err = gh_api(["-X", "PUT", f"{self.copier}/enable"])
+            ok, err = gh_api(["api", "-X", "PUT", f"{self.copier}/enable"])
             print(f"  enable -> {'ok' if ok else err}", flush=True)
             return "active" if ok else state
         return state
@@ -216,14 +224,14 @@ class Supervisor:
         return runs if isinstance(runs, list) else []
 
     def cancel(self, run_id: int) -> bool:
-        ok, err = gh_api(["-X", "POST", f"repos/{self.repo}/actions/runs/{run_id}/cancel"])
+        ok, err = gh_api(["api", "-X", "POST", f"repos/{self.repo}/actions/runs/{run_id}/cancel"])
         print(f"  cancel run {run_id} -> {'ok' if ok else err}", flush=True)
         return ok
 
     def dispatch_copier(self, chain_seconds: int) -> bool:
         ok, err = gh_api(
             [
-                "-X", "POST", f"{self.copier}/dispatches",
+                "api", "-X", "POST", f"{self.copier}/dispatches",
                 "-f", "ref=main",
                 "-f", f"inputs[loop_seconds]={chain_seconds}",
             ]
@@ -328,6 +336,10 @@ def _cycle(
     if decision["dispatch"]:
         ok = supervisor.dispatch_copier(chain_seconds)
         line += " -> dispatched" if ok else " -> DISPATCH FAILED"
+        if not ok:
+            # Visible in the Actions UI as an annotation: a watchdog that cannot
+            # dispatch is a watchdog that is not doing its job.
+            print("::error::copier dispatch failed - the copier may stay idle until this is fixed", flush=True)
     return line
 
 
