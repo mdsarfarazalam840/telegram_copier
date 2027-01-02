@@ -326,7 +326,7 @@ def test_fetch_recent_messages_drains_everything_after_cursor() -> None:
         "entity": -1001,
         "min_id": 100,
         "reverse": True,
-        "limit": module.LIVE_FETCH_CEILING,
+        "limit": module._live_fetch_ceiling(),
     }
     assert [msg.id for msg in result] == [101, 102, 103]
 
@@ -4767,3 +4767,73 @@ def test_forward_chunk_verified_tolerates_stub_clients() -> None:
         )
     )
     assert forwarded == [1, 2] and missing == []
+
+
+# --- anti-flood limits: bounded fetch and bounded copies per pass ------------
+
+
+def test_live_fetch_ceiling_defaults_and_clamps(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    monkeypatch.delenv("LIVE_FETCH_CEILING", raising=False)
+    assert module._live_fetch_ceiling() == 200
+    monkeypatch.setenv("LIVE_FETCH_CEILING", "50")
+    assert module._live_fetch_ceiling() == 50
+    monkeypatch.setenv("LIVE_FETCH_CEILING", "999999")
+    assert module._live_fetch_ceiling() == module.LIVE_FETCH_CEILING
+    monkeypatch.setenv("LIVE_FETCH_CEILING", "1")
+    assert module._live_fetch_ceiling() == 20
+    monkeypatch.setenv("LIVE_FETCH_CEILING", "abc")
+    assert module._live_fetch_ceiling() == 200
+
+
+def test_max_copies_per_pass_defaults_and_clamps(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    monkeypatch.delenv("MAX_COPIES_PER_PASS", raising=False)
+    assert module._max_copies_per_pass() == 60
+    monkeypatch.setenv("MAX_COPIES_PER_PASS", "0")
+    assert module._max_copies_per_pass() == 0  # 0 disables the cap
+    monkeypatch.setenv("MAX_COPIES_PER_PASS", "25")
+    assert module._max_copies_per_pass() == 25
+    monkeypatch.setenv("MAX_COPIES_PER_PASS", "nope")
+    assert module._max_copies_per_pass() == 60
+
+
+def test_copy_pass_stops_at_max_copies_per_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A backlog must drain over passes instead of copying everything at once."""
+    module = load_module()
+    monkeypatch.setenv("MAX_COPIES_PER_PASS", "3")
+
+    async def fake_load_state(client):  # noqa: ANN001
+        return {"sources": {}}, 1
+
+    async def fake_save_state(client, state, state_message_id):  # noqa: ANN001
+        return 1, True
+
+    async def fake_fetch_recent_messages(client, source_id, last_seen_id, cutoff_dt):  # noqa: ANN001
+        return [
+            SimpleNamespace(id=i, message="", grouped_id=i) for i in range(1, 11)
+        ]
+
+    forward_mock = AsyncMock(return_value=(1, 0, (1,)))
+    monkeypatch.setattr(module, "_load_state", fake_load_state)
+    monkeypatch.setattr(module, "_save_state", fake_save_state)
+    monkeypatch.setattr(module, "_fetch_recent_messages", fake_fetch_recent_messages)
+    monkeypatch.setattr(module, "_load_recent_run_snapshot_ids", AsyncMock(return_value={}))
+    monkeypatch.setattr(module, "_forward_with_fallback", forward_mock)
+    monkeypatch.setattr(module, "_save_run_window_ids", AsyncMock(return_value=[]))
+
+    settings = module.AppwriteSettings(
+        api_id=1,
+        api_hash="x",
+        session_string="y",
+        source_channel_ids=(-1001,),
+        destination_channel_id=-2002,
+        limit_per_source=50,
+        lookback_minutes=60,
+    )
+
+    result = asyncio.run(module._copy_source_messages(client=SimpleNamespace(), settings=settings))
+
+    assert result["copied"] == 3
+    assert forward_mock.await_count == 3
+    assert result["partial"] == 1  # resumes next pass from the saved cursor

@@ -116,6 +116,12 @@ jobs:
           # ~5x versus one call per message.
           COPY_BATCH_SIZE: "5"             # one copy call per 5 messages
           COPY_BATCH_PAUSE_SECONDS: "3"    # pace between copy calls
+          # Hard anti-flood limits: a backlog drains over several passes instead of
+          # in one burst. 60 copies per 5-minute pass is at most ~12 messages/min
+          # (normal busy-channel pace); 200 fetched per source per pass keeps the
+          # GetHistory side light too (it used to pull 5000 = 50 requests at once).
+          MAX_COPIES_PER_PASS: "60"
+          LIVE_FETCH_CEILING: "200"
           FLOOD_SLEEP_MAX_SECONDS: "30"    # ride out short flood waits
           FLOOD_RETRY_ATTEMPTS: "2"
           # --- filters (same as the Appwrite function) ---

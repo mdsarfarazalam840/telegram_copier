@@ -154,8 +154,15 @@ def main() -> int:
             if result.get("halted"):
                 wait = int(result.get("flood_wait_seconds") or 0)
                 if wait:
-                    print(f"[run {runs}] flood wait {wait}s - sleeping it off", flush=True)
-                    time.sleep(min(wait, 300))
+                    # Sleep the WHOLE wait Telegram asked for (capped at 15 min)
+                    # plus a small margin. Sleeps used to be cut at 300 s, so a
+                    # 531 s wait was retried after 300 s and flooded again.
+                    sleep_s = min(max(wait, 1), 900) + 10
+                    print(
+                        f"[run {runs}] flood wait {wait}s - pausing {sleep_s}s before the next pass",
+                        flush=True,
+                    )
+                    time.sleep(sleep_s)
         except session_auth_error as exc:  # type: ignore[misc]
             # Retrying cannot fix a revoked/unauthorized session. Abort the whole
             # loop at once (instead of ~60 identical failures over five hours),

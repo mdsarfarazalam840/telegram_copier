@@ -470,3 +470,19 @@ replaces it.
 
 Pacing lowered for Telegram-safety: `COPY_BATCH_SIZE=5`, `COPY_BATCH_PAUSE_SECONDS=3`
 (worth ~1.5 messages/s while a backlog drains, far below normal client behaviour).
+
+### Anti-flood limits (2027-01-02 evening)
+
+The backlog drain flooded: a pass fetched up to 5000 messages per source (50 GetHistory calls)
+and forwarded ~250 of them, every 5 minutes, and a 531 s flood wait was slept only 300 s, so it
+retried too early.
+
+- `LIVE_FETCH_CEILING` env, default **200** per source per pass (upper bound 5000) - the
+  cursor still drains a backlog over several passes.
+- `MAX_COPIES_PER_PASS` env, default **60** across all sources per pass (`0` = off). With the
+  5-minute cadence that is <= ~12 messages/min, a busy-normal channel pace. Hitting the cap
+  sets `partial=1` and the next pass resumes from the checkpointed cursor.
+- `run_loop_local.py` now sleeps the **whole** flood wait Telegram asks for (capped at 900 s)
+  plus 10 s margin, instead of `min(wait, 300)`.
+- workflow: `MAX_COPIES_PER_PASS=60`, `LIVE_FETCH_CEILING=200`, `COPY_BATCH_SIZE=5`,
+  `COPY_BATCH_PAUSE_SECONDS=3`.

@@ -105,7 +105,40 @@ AUTO_CONTINUE_DEFAULT_MAX_RUNS = 10
 # Upper bound on messages fetched for one source in one live run. The cursor only
 # advances past what a run actually delivered, so anything above this ceiling is
 # picked up by the next hourly run instead of being dropped.
-LIVE_FETCH_CEILING = 5000
+LIVE_FETCH_CEILING = 5000          # hard upper bound for LIVE_FETCH_CEILING
+LIVE_FETCH_CEILING_DEFAULT = 200    # per source per pass
+MAX_COPIES_PER_PASS_DEFAULT = 60    # messages copied in one pass across all sources
+
+
+def _live_fetch_ceiling() -> int:
+    """Max messages fetched per source per pass (env LIVE_FETCH_CEILING).
+
+    A pass used to pull up to 5000 messages (50 GetHistory requests back to
+    back) while a backlog drained - that is what produced the FLOOD_WAITs. 200
+    per source per pass still drains a backlog because the cursor only advances
+    past what was handled, while keeping each pass light.
+    """
+    raw = (os.getenv("LIVE_FETCH_CEILING") or "").strip()
+    try:
+        value = int(raw) if raw else LIVE_FETCH_CEILING_DEFAULT
+    except ValueError:
+        value = LIVE_FETCH_CEILING_DEFAULT
+    return max(20, min(value, LIVE_FETCH_CEILING))
+
+
+def _max_copies_per_pass() -> int:
+    """Hard cap on messages copied in one pass (env MAX_COPIES_PER_PASS, 0 = off).
+
+    With the 5-minute loop cadence a cap of 60 is at most ~12 messages/minute,
+    which is a busy-but-normal channel pace and stays far from Telegram's flood
+    thresholds. A backlog simply drains over more passes (cursor resumes).
+    """
+    raw = (os.getenv("MAX_COPIES_PER_PASS") or "").strip()
+    try:
+        value = int(raw) if raw else MAX_COPIES_PER_PASS_DEFAULT
+    except ValueError:
+        value = MAX_COPIES_PER_PASS_DEFAULT
+    return max(0, min(value, LIVE_FETCH_CEILING))
 DB_LOG_LAST_ERROR = ""
 DB_STATE_LAST_ERROR = ""
 STATE_ROW_ID = "state_global_v1"
@@ -1669,7 +1702,7 @@ async def _fetch_recent_messages(
             target,
             min_id=int(last_seen_id),
             reverse=True,
-            limit=LIVE_FETCH_CEILING,
+            limit=_live_fetch_ceiling(),
         ):
             msg_id = int(getattr(msg, "id", 0))
             if msg_id > last_seen_id:
@@ -3564,6 +3597,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
     cutoff_dt = datetime.now(timezone.utc) - timedelta(minutes=settings.lookback_minutes)
     source_run_stats: dict[str, dict[str, Any]] = {}
     run_deadline = _run_deadline_monotonic(settings.backfill_time_budget_seconds)
+    max_copies_per_pass = _max_copies_per_pass()
     run_deadline_hit = False
     backfill_stats: dict[str, Any] = {"enabled": int(settings.backfill_enabled)}
     date_stats: dict[str, Any] = {
@@ -3676,7 +3710,9 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
         live_source_ids = _rotated_live_source_ids(state, settings.source_channel_ids)
     for source_id in live_source_ids:
         key = str(source_id)
-        if _deadline_reached(run_deadline):
+        if _deadline_reached(run_deadline) or (
+            max_copies_per_pass and copied_total >= max_copies_per_pass
+        ):
             run_deadline_hit = True
             break
         counters_before = (
@@ -3783,7 +3819,9 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                 # Throttled: persist progress made by the previous group, so a
                 # crash from here on resumes instead of re-copying it.
                 await _checkpoint(key, cursor_id, recent_ids, source_state_dirty)
-                if _deadline_reached(run_deadline):
+                if _deadline_reached(run_deadline) or (
+                    max_copies_per_pass and copied_total >= max_copies_per_pass
+                ):
                     run_deadline_hit = True
                     break
                 original_group_ids = list(message_ids)
