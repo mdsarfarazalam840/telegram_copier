@@ -518,3 +518,16 @@ retried too early.
   (0 known vulnerabilities; the ws alerts disappeared with appwrite/mqtt).
 - Tests: `npm test` (node --test, lib.js) and `npm run test:browser` (playwright, mocked
   feed/runs) both green; python suite still 205.
+
+### GitHub Pages (2027-01-02)
+
+- `.github/workflows/pages.yml` builds `frontend/` (`npm ci`, `npm test`, `npm run build`)
+  and deploys it with the official Pages actions on every push to `main` that touches
+  `frontend/**`, or on manual dispatch. `frontend/vite.config.js` sets `base: './'` so the
+  build works under the project sub-path.
+- Pages was enabled with `build_type: workflow`.
+- Live: https://mdsarfarazalam840.github.io/telegram_copier/ (the account's Pages custom
+  domain also serves it: https://mdsaifedu.eu.cc/telegram_copier/).
+- Data stays live without redeploys: the page polls `copier-feed/feed.json` (updated by
+  every copier pass) and the public Actions runs API. HTTPS enforcement on the custom
+  domain is pending a certificate (the github.io URL is already HTTPS).
