@@ -4867,3 +4867,43 @@ def test_pending_estimate_sums_across_sources() -> None:
     module = load_module()
     state = {"sources": {"-1001": {"last_id": 10}, "-1002": {"last_id": 20}}}
     assert module._pending_estimate(state, (-1001, -1002), {-1001: 15, -1002: 60}) == 45
+
+
+def test_copy_source_messages_reports_pending_estimate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """pending_estimate = newest id (prescan) minus the cursor, per source."""
+    module = load_module()
+
+    async def fake_load_state(client):  # noqa: ANN001
+        return {"sources": {"-1001": {"last_id": 100, "recent": []}}}, 1
+
+    async def fake_save_state(client, state, state_message_id):  # noqa: ANN001
+        return 1, True
+
+    async def fake_fetch_recent_messages(client, source_id, last_seen_id, cutoff_dt):  # noqa: ANN001
+        return [SimpleNamespace(id=120, message="", grouped_id=120)]
+
+    async def fake_latest(client, source_ids, resolved):  # noqa: ANN001
+        return {-1001: 150}
+
+    monkeypatch.setattr(module, "_load_state", fake_load_state)
+    monkeypatch.setattr(module, "_save_state", fake_save_state)
+    monkeypatch.setattr(module, "_fetch_recent_messages", fake_fetch_recent_messages)
+    monkeypatch.setattr(module, "_latest_message_ids", fake_latest)
+    monkeypatch.setattr(module, "_load_recent_run_snapshot_ids", AsyncMock(return_value={}))
+    monkeypatch.setattr(module, "_forward_with_fallback", AsyncMock(return_value=(1, 0, (120,))))
+    monkeypatch.setattr(module, "_save_run_window_ids", AsyncMock(return_value=[]))
+
+    settings = module.AppwriteSettings(
+        api_id=1,
+        api_hash="x",
+        session_string="y",
+        source_channel_ids=(-1001,),
+        destination_channel_id=-2002,
+        limit_per_source=50,
+        lookback_minutes=60,
+    )
+
+    result = asyncio.run(module._copy_source_messages(client=SimpleNamespace(), settings=settings))
+
+    # cursor moved 100 -> 120, newest is 150 -> 30 still pending
+    assert result["pending_estimate"] == 30
