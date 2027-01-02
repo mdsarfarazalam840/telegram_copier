@@ -486,3 +486,19 @@ retried too early.
   plus 10 s margin, instead of `min(wait, 300)`.
 - workflow: `MAX_COPIES_PER_PASS=60`, `LIVE_FETCH_CEILING=200`, `COPY_BATCH_SIZE=5`,
   `COPY_BATCH_PAUSE_SECONDS=3`.
+
+### Live-first copy + hardening (2027-01-02)
+
+- **Live-first block.** While a backlog exists the drain is oldest-first; a second,
+  newest-first pass copies brand-new posts immediately so today's messages never wait
+  behind it. Per source the state keeps `front_floor`/`front_id` (the range already
+  copied from the top). The drain ignores ids >= `front_floor` and merges back into
+  `last_id` when it reaches the block (`_run_live_front_for_source`,
+  `_get_source_front`, `_set_source_front`). It runs only when the prescan shows
+  `latest_id > last_id`, so it costs no extra API call otherwise. New metric in the
+  run line: `live_front_copied`.
+- **`pending_estimate`** now counts only the real backlog: `(front_floor - 1) - last_id`
+  plus arrivals above `front_id`.
+- **Supply chain:** all `uses:` pinned to commit SHAs; `requirements*.txt` hash-pinned
+  with `pip --require-hashes`; `SECURITY.md` documents the threat model. Repo default
+  `GITHUB_TOKEN` permissions are read-only.

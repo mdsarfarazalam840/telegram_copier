@@ -3533,9 +3533,159 @@ def _pending_estimate(
         cursor = int(entry.get("last_id", 0) or 0)
         if cursor <= 0:
             continue  # no cursor yet: the first-run window applies, nothing to drain
-        if latest > cursor:
-            pending += latest - cursor
+        front_floor = int(entry.get("front_floor", 0) or 0)
+        front_id = int(entry.get("front_id", 0) or 0)
+        # The live block [front_floor, front_id] is already handled: the backlog
+        # to drain is up to front_floor - 1, plus anything brand new above front_id.
+        target = (front_floor - 1) if front_floor else latest
+        if target > cursor:
+            pending += target - cursor
+        if front_id and latest > front_id:
+            pending += latest - front_id
     return pending
+
+
+def _get_source_front(state: dict[str, Any], key: str) -> tuple[int, int]:
+    """Return (front_floor, front_id) of the live block, (0, 0) when there is none.
+
+    While a backlog exists, new arrivals are copied from the newest side so they
+    never wait behind the oldest-first drain:
+      * ids in [front_floor, front_id]  -> handled by the live pass
+      * ids <= last_id                  -> handled by the drain
+      * (last_id, front_floor)          -> still waiting (the backlog)
+    When the drain reaches front_floor the block is merged into last_id again.
+    """
+    entry = (state.get("sources") or {}).get(key)
+    if not isinstance(entry, dict):
+        return 0, 0
+    return int(entry.get("front_floor", 0) or 0), int(entry.get("front_id", 0) or 0)
+
+
+def _set_source_front(state: dict[str, Any], key: str, floor: int, top: int) -> None:
+    entry = state.setdefault("sources", {}).setdefault(key, {})
+    if not isinstance(entry, dict):
+        entry = {}
+        state["sources"][key] = entry
+    entry["front_floor"] = int(floor)
+    entry["front_id"] = int(top)
+
+
+async def _run_live_front_for_source(
+    client: Any,
+    settings: AppwriteSettings,
+    state: dict[str, Any],
+    key: str,
+    source_id: int,
+    source_entity_kwargs: dict[str, Any],
+    cutoff_dt: datetime,
+    max_copies_per_pass: int,
+    copied_so_far: int,
+    prescan_latest: int,
+) -> dict[str, int]:
+    """Copy brand-new messages from the newest side of one source.
+
+    The cursor drain goes oldest-first, so with a large backlog today's posts
+    would sit behind it for hours. This grabs the other end first: everything
+    newer than the stored live block (front_id), or the lookback window on the
+    first pass, and records it as the live block [front_floor, front_id].
+    Raises FloodHalt like the rest of the copy path when Telegram says slow down.
+    """
+    empty = {"copied": 0, "skipped": 0, "fetched": 0}
+    if max_copies_per_pass and copied_so_far >= max_copies_per_pass:
+        return empty
+
+    front_floor, front_id = _get_source_front(state, key)
+    if front_id and prescan_latest and prescan_latest <= front_id:
+        return empty
+
+    target = source_entity_kwargs.get("source_entity", source_id)
+    messages: list[Any] = []
+    if front_id > 0:
+        async for msg in client.iter_messages(
+            target, min_id=int(front_id), reverse=True, limit=_live_fetch_ceiling()
+        ):
+            mid = int(getattr(msg, "id", 0) or 0)
+            if mid > front_id:
+                messages.append(msg)
+    else:
+        # First live pass: the lookback window is what "new" means right now.
+        messages = await _fetch_recent_messages(
+            client=client,
+            source_id=source_id,
+            last_seen_id=0,
+            cutoff_dt=cutoff_dt,
+            **source_entity_kwargs,
+        )
+
+    by_id: dict[int, Any] = {}
+    for msg in messages:
+        mid = int(getattr(msg, "id", 0) or 0)
+        if mid > front_id:
+            by_id[mid] = msg
+    if not by_id:
+        return empty
+
+    ordered = sorted(by_id.values(), key=lambda m: int(getattr(m, "id", 0)))
+    floor = front_floor or int(getattr(ordered[0], "id", 0))
+    top = front_id
+    budget = (max_copies_per_pass - copied_so_far) if max_copies_per_pass else 0
+
+    copied = 0
+    skipped = 0
+    halt: Any = None
+    batch = _CopyBatchQueue(client, settings.destination_channel_id, source_id, source_entity_kwargs)
+    try:
+        for is_album, ids in _group_message_ids(ordered):
+            if budget and copied >= budget:
+                break
+            if batch.wants(by_id, list(ids), is_album):
+                b_copied, b_skipped, b_ids, b_halt = await batch.add(list(ids))
+                copied += b_copied
+                skipped += b_skipped
+                if b_ids:
+                    top = max(top, max(b_ids))
+                if b_halt is not None:
+                    halt = b_halt
+                    break
+                continue
+            f_copied, f_skipped, f_ids, f_halt = await batch.flush()
+            copied += f_copied
+            skipped += f_skipped
+            if f_ids:
+                top = max(top, max(f_ids))
+            if f_halt is not None:
+                halt = f_halt
+                break
+            try:
+                c_copied, c_skipped, processed = await _forward_with_fallback(
+                    client=client,
+                    destination_channel_id=settings.destination_channel_id,
+                    source_id=source_id,
+                    message_ids=list(ids),
+                    as_album=is_album and len(ids) > 1,
+                    **source_entity_kwargs,
+                )
+                copied += c_copied
+                skipped += c_skipped
+                if processed:
+                    top = max(top, max(processed))
+            except FloodHalt as exc:
+                halt = exc
+                break
+        if halt is None:
+            b_copied, b_skipped, b_ids, b_halt = await batch.flush()
+            copied += b_copied
+            skipped += b_skipped
+            if b_ids:
+                top = max(top, max(b_ids))
+            if b_halt is not None:
+                halt = b_halt
+    finally:
+        if copied or skipped:
+            _set_source_front(state, key, floor, top)
+    if halt is not None:
+        raise halt
+    return {"copied": copied, "skipped": skipped, "fetched": len(ordered)}
 
 
 async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict[str, Any]:
@@ -3550,6 +3700,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
     fetched_total = 0
     sources_with_new_messages = 0
     sources_unchanged_total = 0
+    live_front_copied_total = 0
     checkpoints_total = 0
     state, state_message_id = await _load_state(client)
     if "sources" not in state:
@@ -3789,6 +3940,35 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                 sources_unchanged_total += 1
                 source_stats["status"] = "unchanged"
                 continue
+
+            # Live-first: copy brand-new posts from the newest side so they never
+            # wait behind the oldest-first backlog drain.
+            front_floor, front_id = _get_source_front(state, key)
+            # Needs the prescan's latest id to know there is something new above
+            # the drain cursor; without it the normal drain is used.
+            if not force_full_copy and latest_id and latest_id > last_seen_id:
+                live_stats = await _run_live_front_for_source(
+                    client=client,
+                    settings=settings,
+                    state=state,
+                    key=key,
+                    source_id=source_id,
+                    source_entity_kwargs=source_entity_kwargs,
+                    cutoff_dt=cutoff_dt,
+                    max_copies_per_pass=max_copies_per_pass,
+                    copied_so_far=copied_total,
+                    prescan_latest=latest_id,
+                )
+                copied_total += live_stats["copied"]
+                live_front_copied_total += live_stats["copied"]
+                skipped_invalid_total += live_stats["skipped"]
+                skipped_invalid_runtime_total += live_stats["skipped"]
+                if live_stats["copied"] or live_stats["skipped"]:
+                    sources_with_new_messages += 1
+                    updated_source_keys.append(key)
+                    changed = True
+                front_floor, front_id = _get_source_front(state, key)
+
             # Fetch recent messages by traversing backward until lookback cutoff.
             messages = await _fetch_recent_messages(
                 client=client,
@@ -3821,6 +4001,9 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                 if mid > 0:
                     dedup_by_id[mid] = msg
             messages = sorted(dedup_by_id.values(), key=lambda m: int(getattr(m, "id", 0)))
+            if front_floor:
+                # ids in the live block are already handled from the top side
+                messages = [m for m in messages if int(getattr(m, "id", 0)) < front_floor]
             max_fetched_id = max((int(getattr(msg, "id", 0)) for msg in messages), default=0)
             copy_batch = _CopyBatchQueue(
                 client, settings.destination_channel_id, source_id, source_entity_kwargs
@@ -3830,6 +4013,16 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
             run_window_ids_by_source[key] = [int(getattr(msg, "id", 0)) for msg in messages if int(getattr(msg, "id", 0)) > 0]
             fetched_total += len(messages)
             if not messages:
+                # Backlog finished: the drain reached the live block, merge them
+                # back into the single cursor.
+                if front_floor:
+                    _set_source_state(state, key, max(front_id, last_seen_id), recent_ids)
+                    _set_source_front(state, key, 0, 0)
+                    updated_source_keys.append(key)
+                    changed = True
+                    source_state_dirty = True
+                    source_stats["status"] = "caught_up"
+                    continue
                 # Nothing inside the lookback window. Remember where the source is
                 # now, otherwise it keeps last_id=0 forever and every run has to
                 # fetch its history again instead of letting the prescan skip it.
@@ -4192,6 +4385,12 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
             if batch_halt is not None:
                 run_deadline_hit = True
 
+            if front_floor and cursor_id >= front_floor - 1:
+                # The drain reached the live block: merge and clear it.
+                cursor_id = max(cursor_id, front_id)
+                _set_source_front(state, key, 0, 0)
+                source_state_dirty = True
+
             if cursor_id > last_seen_id or source_state_dirty:
                 _set_source_state(state, key, cursor_id, recent_ids)
                 updated_source_keys.append(key)
@@ -4385,6 +4584,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
         "sources_unchanged": sources_unchanged_total,
         "state_checkpoints": checkpoints_total,
         "pending_estimate": pending_estimate,
+        "live_front_copied": live_front_copied_total,
         "sources": len(settings.source_channel_ids),
         "partial": run_partial,
         "deadline_reached": run_partial,

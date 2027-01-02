@@ -65,6 +65,7 @@ def _summary(result: dict[str, Any]) -> str:
         "fetched",
         "sources_unchanged",
         "pending_estimate",
+        "live_front_copied",
         "skipped_duplicate_recent",
         "skipped_cursor_gate",
         "skipped_blocked_ad",

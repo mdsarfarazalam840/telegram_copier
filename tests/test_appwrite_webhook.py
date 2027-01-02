@@ -4907,3 +4907,143 @@ def test_copy_source_messages_reports_pending_estimate(monkeypatch: pytest.Monke
 
     # cursor moved 100 -> 120, newest is 150 -> 30 still pending
     assert result["pending_estimate"] == 30
+
+
+# --- live-first: new posts copied immediately while the backlog drains --------
+
+
+def test_source_front_state_roundtrip() -> None:
+    module = load_module()
+    state = {"sources": {"-1001": {"last_id": 100}}}
+    assert module._get_source_front(state, "-1001") == (0, 0)
+    module._set_source_front(state, "-1001", 140, 150)
+    assert module._get_source_front(state, "-1001") == (140, 150)
+    assert state["sources"]["-1001"]["last_id"] == 100  # drain cursor untouched
+
+
+def test_pending_estimate_excludes_the_live_block() -> None:
+    module = load_module()
+    state = {
+        "sources": {
+            "-1001": {"last_id": 100, "front_floor": 140, "front_id": 150},
+            "-1002": {"last_id": 500},  # caught up
+        }
+    }
+    latest = {-1001: 150, -1002: 500}
+    # backlog is 101..139 -> 39 messages; live block 140..150 already handled
+    assert module._pending_estimate(state, (-1001, -1002), latest) == 39
+    # a new arrival above front_id counts as pending
+    latest[-1001] = 152
+    assert module._pending_estimate(state, (-1001, -1002), latest) == 41
+
+
+def test_live_front_copies_new_messages_and_records_the_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module()
+    monkeypatch.setenv("COPY_MODE", "copy")
+    monkeypatch.setenv("COPY_BATCH_SIZE", "1")
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.iter_calls: list[dict] = []
+
+        async def iter_messages(self, target, **kwargs):  # noqa: ANN001, ANN003
+            self.iter_calls.append(kwargs)
+            now = datetime.now(timezone.utc)
+            for mid in (141, 142, 143, 144, 145):
+                yield SimpleNamespace(id=mid, message="", grouped_id=None, media=None, gif=False, date=now)
+
+    async def fake_forward(**kwargs):  # noqa: ANN003
+        ids = tuple(int(m) for m in kwargs["message_ids"])
+        return len(ids), 0, ids
+
+    monkeypatch.setattr(module, "_forward_with_fallback", fake_forward)
+
+    state = {"sources": {"-1001": {"last_id": 100}}}
+    client = FakeClient()
+    settings = module.AppwriteSettings(
+        api_id=1,
+        api_hash="x",
+        session_string="y",
+        source_channel_ids=(-1001,),
+        destination_channel_id=-2002,
+        limit_per_source=50,
+        lookback_minutes=10,
+    )
+
+    stats = asyncio.run(
+        module._run_live_front_for_source(
+            client=client,
+            settings=settings,
+            state=state,
+            key="-1001",
+            source_id=-1001,
+            source_entity_kwargs={},
+            cutoff_dt=datetime.now(timezone.utc),
+            max_copies_per_pass=0,
+            copied_so_far=0,
+            prescan_latest=145,
+        )
+    )
+
+    assert stats["copied"] == 5
+    assert module._get_source_front(state, "-1001") == (141, 145)
+    assert state["sources"]["-1001"]["last_id"] == 100  # cursor left for the drain
+    assert "min_id" not in client.iter_calls[0]  # first pass uses the lookback window
+
+
+def test_drain_collapses_the_live_block_when_it_reaches_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module()
+    monkeypatch.setenv("COPY_MODE", "copy")
+
+    async def fake_load_state(client):  # noqa: ANN001
+        return {"sources": {"-1001": {"last_id": 100, "front_floor": 103, "front_id": 105}}}, 1
+
+    async def fake_save_state(client, state, state_message_id):  # noqa: ANN001
+        module_last["state"] = state
+        return 1, True
+
+    async def fake_fetch(client, source_id, last_seen_id, cutoff_dt):  # noqa: ANN001
+        return [
+            SimpleNamespace(id=i, message="", grouped_id=i, media=None, gif=False)
+            for i in (101, 102, 103, 104, 105)
+        ]
+
+    async def fake_latest(client, ids, resolved):  # noqa: ANN001
+        return {-1001: 105}
+
+    async def fake_forward(**kwargs):  # noqa: ANN003
+        ids = tuple(int(m) for m in kwargs["message_ids"])
+        return len(ids), 0, ids
+
+    module_last = {"state": None}
+
+    monkeypatch.setattr(module, "_load_state", fake_load_state)
+    monkeypatch.setattr(module, "_save_state", fake_save_state)
+    monkeypatch.setattr(module, "_fetch_recent_messages", fake_fetch)
+    monkeypatch.setattr(module, "_latest_message_ids", fake_latest)
+    monkeypatch.setattr(module, "_forward_with_fallback", fake_forward)
+    monkeypatch.setattr(module, "_load_recent_run_snapshot_ids", AsyncMock(return_value={}))
+    monkeypatch.setattr(module, "_save_run_window_ids", AsyncMock(return_value=[]))
+
+    settings = module.AppwriteSettings(
+        api_id=1,
+        api_hash="x",
+        session_string="y",
+        source_channel_ids=(-1001,),
+        destination_channel_id=-2002,
+        limit_per_source=50,
+        lookback_minutes=10,
+    )
+
+    result = asyncio.run(module._copy_source_messages(client=SimpleNamespace(), settings=settings))
+
+    # only 101 and 102 are below the live block (103..105 already copied from the top)
+    assert result["copied"] == 2
+    entry = module_last["state"]["sources"]["-1001"]
+    assert entry["last_id"] == 105        # collapsed: drain caught the block
+    assert entry.get("front_floor", 0) == 0
+    assert entry.get("front_id", 0) == 0
