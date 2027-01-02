@@ -452,3 +452,21 @@ workflow still showed green because the exit code needed `failures >= runs`. Fix
   then `gh secret set SESSION_STRING -R mdsarfarazalam840/telegram_copier`, then
   `gh workflow run copier-loop.yml -f loop_seconds=18000`. Never run local scripts with the
   same SESSION_STRING while the Actions copier is connected.
+
+### Partial forward results + gentle pacing (2027-01-02)
+
+`client.forward_messages` returns one entry per id: the Message, or `None` when Telegram gave
+no mapping (deleted source id, or a partial result after `WORKER_BUSY_TOO_LONG_RETRY`
+retries). The batch path counted the whole chunk as copied, so those ids were marked handled
+and the cursor moved past them. Now `_forward_chunk_verified` splits the result into
+forwarded/missing, retries the missing ids once, logs
+`forward: N of M not confirmed by Telegram (deleted/invalid)` and counts unconfirmed ids as
+skipped (still handled, so the cursor does not stall). Stub clients returning `[]` are treated
+as "all copied".
+
+Telethon's own mapping warning (a multi-KB dump per partial batch) is silenced in
+`run_loop_local.py` via the `telethon.client.messageparse` logger; the concise line above
+replaces it.
+
+Pacing lowered for Telegram-safety: `COPY_BATCH_SIZE=5`, `COPY_BATCH_PAUSE_SECONDS=3`
+(worth ~1.5 messages/s while a backlog drains, far below normal client behaviour).

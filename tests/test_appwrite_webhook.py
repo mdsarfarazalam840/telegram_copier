@@ -4680,3 +4680,90 @@ def test_run_loop_aborts_immediately_on_session_auth_error(monkeypatch, tmp_path
     assert rc == 1
     assert len(attempts) == 1, f"expected fail-fast, got {len(attempts)} attempts"
     assert "copier_fatal=1" in gh_env.read_text()
+
+
+# --- partial forward results: only count what Telegram confirmed ---------------
+
+
+def test_deliver_copy_batch_counts_partial_forward_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A None entry in the forward result means Telegram did not forward that id."""
+    module = load_module()
+    monkeypatch.setenv("COPY_MODE", "copy")
+    monkeypatch.setenv("COPY_BATCH_SIZE", "4")
+    monkeypatch.setenv("COPY_BATCH_PAUSE_SECONDS", "0")
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.calls: list[list[int]] = []
+
+        async def forward_messages(self, **kwargs):  # noqa: ANN003
+            ids = list(kwargs["messages"])
+            self.calls.append(ids)
+            # first call: id 3 is not confirmed (deleted/invalid source message)
+            if ids == [1, 2, 3, 4]:
+                return [object(), object(), None, object()]
+            # retry for the missing id also fails -> stays skipped
+            return [None]
+
+    client = FakeClient()
+    copied, skipped, handled, halt = asyncio.run(
+        module._deliver_copy_batch(
+            client=client,
+            destination_channel_id=-2002,
+            source_id=-1001,
+            message_ids=[1, 2, 3, 4],
+        )
+    )
+
+    assert halt is None
+    assert copied == 3
+    assert skipped == 1
+    assert handled == {1, 2, 3, 4}  # cursor can move past the dead id
+    assert client.calls == [[1, 2, 3, 4], [3]]  # one retry for the missing id only
+
+
+def test_deliver_copy_batch_retry_recovers_a_worker_busy_gap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module()
+    monkeypatch.setenv("COPY_MODE", "copy")
+    monkeypatch.setenv("COPY_BATCH_SIZE", "3")
+    monkeypatch.setenv("COPY_BATCH_PAUSE_SECONDS", "0")
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.calls: list[list[int]] = []
+
+        async def forward_messages(self, **kwargs):  # noqa: ANN003
+            ids = list(kwargs["messages"])
+            self.calls.append(ids)
+            if ids == [7, 8, 9]:
+                return [object(), None, object()]
+            return [object()]  # the retry of [8] succeeds
+
+    copied, skipped, handled, halt = asyncio.run(
+        module._deliver_copy_batch(
+            client=FakeClient(),
+            destination_channel_id=-2002,
+            source_id=-1001,
+            message_ids=[7, 8, 9],
+        )
+    )
+
+    assert copied == 3 and skipped == 0
+    assert handled == {7, 8, 9}
+
+
+def test_forward_chunk_verified_tolerates_stub_clients() -> None:
+    module = load_module()
+
+    class StubClient:
+        async def forward_messages(self, **kwargs):  # noqa: ANN003
+            return []
+
+    forwarded, missing = asyncio.run(
+        module._forward_chunk_verified(
+            client=StubClient(), destination_channel_id=-2002, from_peer=-1001, chunk=[1, 2]
+        )
+    )
+    assert forwarded == [1, 2] and missing == []

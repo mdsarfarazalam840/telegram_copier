@@ -2430,6 +2430,35 @@ class _CopyBatchQueue:
         )
 
 
+async def _forward_chunk_verified(
+    client: Any,
+    destination_channel_id: int,
+    from_peer: Any,
+    chunk: list[int],
+) -> tuple[list[int], list[int]]:
+    """Forward `chunk` and report which ids Telegram actually confirmed.
+
+    `client.forward_messages` returns one entry per id: the forwarded Message, or
+    None when Telegram gave no mapping for it (deleted source id, or a partial
+    WORKER_BUSY result). Counting the whole chunk as copied - as this did before -
+    silently marked those as delivered and moved the cursor past them.
+
+    Fakes/clients that return [] or None are treated as "all copied" so older
+    stubs keep working.
+    """
+    result = await client.forward_messages(
+        entity=destination_channel_id,
+        messages=list(chunk),
+        from_peer=from_peer,
+        drop_author=True,
+    )
+    if isinstance(result, (list, tuple)) and len(result) == len(chunk):
+        forwarded = [mid for mid, msg in zip(chunk, result) if msg is not None]
+        missing = [mid for mid, msg in zip(chunk, result) if msg is None]
+        return forwarded, missing
+    return list(chunk), []
+
+
 async def _deliver_copy_batch(
     client: Any,
     destination_channel_id: int,
@@ -2484,13 +2513,39 @@ async def _deliver_copy_batch(
                     from_peer = source_entity_kwargs.get("source_entity")
                     if from_peer is None:
                         from_peer = source_id
-                    await client.forward_messages(
-                        entity=destination_channel_id,
-                        messages=chunk,
+                    forwarded, missing = await _forward_chunk_verified(
+                        client=client,
+                        destination_channel_id=destination_channel_id,
                         from_peer=from_peer,
-                        drop_author=True,
+                        chunk=chunk,
                     )
-                    got_copied, got_skipped, got_ids = len(chunk), 0, set(chunk)
+                    if missing:
+                        # One retry for the ids Telegram did not confirm: a
+                        # WORKER_BUSY retry can leave a gap. Ids that are deleted
+                        # or otherwise invalid stay missing and are recorded as
+                        # skipped so the cursor moves past them.
+                        if pause_seconds:
+                            await asyncio.sleep(pause_seconds)
+                        try:
+                            extra_forwarded, still_missing = await _forward_chunk_verified(
+                                client=client,
+                                destination_channel_id=destination_channel_id,
+                                from_peer=from_peer,
+                                chunk=missing,
+                            )
+                            forwarded = forwarded + extra_forwarded
+                            missing = still_missing
+                        except Exception:  # noqa: BLE001 - keep the first result
+                            pass
+                    if missing:
+                        print(
+                            f"  forward: {len(missing)} of {len(chunk)} not confirmed by Telegram "
+                            f"(deleted/invalid): {missing[:10]}",
+                            flush=True,
+                        )
+                    got_copied = len(forwarded)
+                    got_skipped = len(missing)
+                    got_ids = set(forwarded) | set(missing)
                 return got_copied, got_skipped, got_ids, None
             except FloodWaitError as exc:
                 waited = int(getattr(exc, "seconds", 0) or 0)

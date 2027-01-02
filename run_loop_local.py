@@ -78,9 +78,24 @@ def _summary(result: dict[str, Any]) -> str:
     return " ".join(f"{key}={result.get(key)}" for key in keys if result.get(key) is not None)
 
 
+def _quiet_telethon_mapping_warning() -> None:
+    """Telethon logs a several-KB warning for every partially-forwarded batch.
+
+    We now handle that case explicitly (forward: N of M not confirmed), so the
+    raw dump is just noise in the Actions log.
+    """
+    try:
+        import logging
+
+        logging.getLogger("telethon.client.messageparse").setLevel(logging.ERROR)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def main() -> int:
     if load_dotenv is not None:
         load_dotenv()
+    _quiet_telethon_mapping_warning()
 
     parser = argparse.ArgumentParser(description="Run the copier once, or in a polling loop.")
     parser.add_argument("--loop", action="store_true", help="keep running until --max-seconds")
