@@ -1,357 +1,358 @@
-import { createService } from './appwrite-service.js';
-import { client, projectName } from './appwrite.js';
-import { DEFAULT_CONFIG, validateConfig, metric, describeError, executionOutcome } from './data.js';
+import {
+  DEFAULT_SETTINGS,
+  normalizeSettings,
+  feedUrl,
+  runsUrl,
+  formatNumber,
+  relativeTime,
+  humanDuration,
+  splitRuns,
+  deskState,
+  itemsFromFeed,
+  filterItems,
+  sourceTally,
+  newItemKeys,
+  itemKey,
+  kindGlyph,
+  timeLabel,
+} from './lib.js';
 
-const $ = (selector) => document.querySelector(selector);
-const $$ = (selector) => [...document.querySelectorAll(selector)];
-const configKey = 'relayroom.appwrite.v1';
-let service;
-let user;
-let generation = 0;
-let busy = false;
-let refreshing = false;
-let days = 1;
-let dashboard = null;
-let executions = [];
-let activeExecution = null;
-let sourcePage = 0;
-let historyPage = 0;
-const SOURCE_PAGE_SIZE = 6;
-const HISTORY_PAGE_SIZE = 5;
+const STORAGE_KEY = 'copydesk.settings.v2';
 
-const labels = { completed: 'Completed', completed_with_errors: 'Completed with source errors', halted: 'Paused by Telegram', running: 'Running checkpoint', failed: 'Failed', processing: 'Processing', waiting: 'Queued', scheduled: 'Scheduled' };
-const formatNumber = (value) => metric(value) === null ? '—' : value.toLocaleString('en-IN');
-function time(value, short = false) {
-  if (!value || !Number.isFinite(new Date(value).getTime())) return '—';
-  return new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', ...(short ? {} : { month: 'short', day: 'numeric' }), hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(value)) + ' IST';
-}
-function text(selector, value) { $(selector).textContent = value; }
-function element(tag, value, className = '') {
-  const node = document.createElement(tag);
-  node.textContent = value;
-  node.className = className;
-  return node;
-}
-function toast(message, success = true) {
-  text('#toast-text', message);
-  text('.toast-icon', success ? '✓' : '!');
-  $('#toast').classList.add('show');
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => $('#toast').classList.remove('show'), 5000);
-}
-function connectionState(label) {
-  text('#connection-state', label);
-  text('#live-label', label);
-}
-function check(name, state, message) {
-  const node = $(`#check-${name}`);
-  node.className = state;
-  node.innerHTML = `<i></i>${message}`;
-}
-function controls() {
-  $('#run-button').disabled = !user || busy || !!activeExecution;
-  $('#refresh-button').disabled = !user || refreshing;
-  $('#signout-button').hidden = !user;
-  $('#signout-button').disabled = busy;
-  $$('#connection-form button, #connection-form input, #connection-form select').forEach((node) => { node.disabled = busy; });
-  $$('.range').forEach((node) => { node.disabled = refreshing; });
-}
-function clearData() {
-  dashboard = null;
-  executions = [];
-  activeExecution = null;
-  sourcePage = 0;
-  historyPage = 0;
-  renderDashboard();
-  renderExecutions();
-  text('#checked-at', 'No data loaded');
-  text('#data-message', 'No live data loaded.');
-  text('#account-name', 'Signed out');
-}
-function renderChart(history) {
-  const runs = history.filter((run) => run.observed !== null && run.timestamp >= Date.now() - days * 86400000).reverse();
-  const max = Math.max(1, ...runs.map((run) => run.observed));
-  const start = Date.now() - days * 86400000;
-  const path = runs.map((run, i) => `${i ? 'L' : 'M'}${Math.max(0, (run.timestamp - start) / (days * 86400000) * 800).toFixed(1)},${(228 - run.observed / max * 208).toFixed(1)}`).join(' ');
-  $('#cyan-path').setAttribute('d', runs.length === 1 ? `${path} l1,0` : path);
-  text('#chart-total', `${runs.length} recorded runs`);
-  text('#chart-start', runs.length ? time(runs[0].timestamp) : '—');
-  text('#chart-end', runs.length ? time(runs.at(-1).timestamp) : '—');
-}
-function renderDashboard() {
-  const latest = dashboard?.latest;
-  const m = latest?.metrics || {};
-  const stale = latest && Date.now() - latest.timestamp > 30 * 60000;
-  text('#route-status', latest ? `${stale ? 'Old record · ' : ''}${labels[latest.status] || 'Unknown'}` : 'Unknown');
-  text('#run-state', latest ? labels[latest.status] || 'Unknown status' : 'Waiting for data');
-  text('#last-pulse', time(latest?.timestamp));
-  text('#run-summary', latest ? `Recorded ${time(latest.timestamp)}` : 'Connect to load your copier state.');
-  text('#run-note', stale ? 'Latest record is over 30 minutes old. Check the deployed schedule.' : '— means the deployed function did not persist this metric.');
-  text('#window-value', latest?.window ? `${latest.window} min` : '—');
-  text('#state-time', time(dashboard?.updatedAt, true));
-  text('#snapshot-value', formatNumber(latest?.observed));
-  for (const [id, key] of Object.entries({ 'fetched-value': 'fetched', 'copied-value': 'copied', 'held-value': 'skipped_invalid', 'scrubbed-value': 'filtered_links' })) text(`#${id}`, formatNumber(m[key]));
-  const sources = Object.entries(dashboard?.state?.sources || {});
-  text('#source-count', dashboard ? `${sources.length} checkpoints` : '—');
-  $('#channel-list').replaceChildren();
-  const sourcePages = Math.max(1, Math.ceil(sources.length / SOURCE_PAGE_SIZE));
-  sourcePage = Math.min(sourcePage, sourcePages - 1);
-  const visibleSources = sources.slice(sourcePage * SOURCE_PAGE_SIZE, (sourcePage + 1) * SOURCE_PAGE_SIZE);
-  for (const [id, state] of visibleSources) {
-    const row = element('div', '', 'channel-row');
-    const info = element('div', '', 'channel-info');
-    info.append(element('strong', id), element('small', `Cursor ${state.last_id ?? '—'} · ${time(state.updated_at_ist || state.updated_at_utc)}`));
-    row.append(info);
-    $('#channel-list').append(row);
+const state = {
+  settings: normalizeSettings(readStored()),
+  feed: null,
+  feedError: '',
+  copierRuns: [],
+  watchdogRuns: [],
+  runsError: '',
+  runsStamp: 0,
+  source: '',
+  query: '',
+  renderedKeys: new Set(),
+  timer: 0,
+  clockTimer: 0,
+};
+
+function readStored() {
+  try {
+    return JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null') || DEFAULT_SETTINGS;
+  } catch {
+    return DEFAULT_SETTINGS;
   }
-  if (!sources.length) text('#channel-list', 'No source checkpoints available.');
-  text('#source-page-label', `${sources.length ? sourcePage + 1 : 1} / ${sourcePages}`);
-  $('#source-pagination [data-page="source-prev"]').disabled = sourcePage === 0;
-  $('#source-pagination [data-page="source-next"]').disabled = sourcePage >= sourcePages - 1;
-  $('#policy-list').replaceChildren();
-  for (const [title, key] of [['Ad markers blocked', 'skipped_blocked_ad'], ['GIFs blocked', 'skipped_blocked_gif'], ['Recent duplicates skipped', 'skipped_duplicate_recent'], ['Cursor gate skips', 'skipped_cursor_gate'], ['Invalid at runtime', 'skipped_invalid_runtime']]) {
-    const row = element('div', '', 'policy-row');
-    row.append(element('div', title), element('span', formatNumber(m[key]), 'policy-value'));
-    $('#policy-list').append(row);
+}
+
+function writeStored(value) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(value));
+  } catch {
+    /* private mode: settings simply don't persist */
   }
-  const history = dashboard?.history || [];
-  $('#timeline').replaceChildren();
-  const historyPages = Math.max(1, Math.ceil(history.length / HISTORY_PAGE_SIZE));
-  historyPage = Math.min(historyPage, historyPages - 1);
-  const visibleHistory = history.slice(historyPage * HISTORY_PAGE_SIZE, (historyPage + 1) * HISTORY_PAGE_SIZE);
-  for (const run of visibleHistory) {
-    const row = element('div', '', 'timeline-item');
-    const info = element('div', '');
-    info.append(element('strong', labels[run.status] || run.status || 'Unknown'), element('small', `${time(run.timestamp)} · ${formatNumber(run.observed)} observed`));
-    row.append(info);
-    $('#timeline').append(row);
+}
+
+/* ---------- icons (hand-drawn, geometric, no emoji) ---------- */
+
+const GLYPHS = {
+  film: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="1.5" y="3" width="13" height="10"/><path d="M4.5 3v10M11.5 3v10M1.5 6h3M1.5 10h3M11.5 6h3M11.5 10h3"/></svg>',
+  stack: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="5" y="1.5" width="9.5" height="7.5"/><path d="M2.5 5.5v8h8"/></svg>',
+  frame: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="1.5" y="2.5" width="13" height="11"/><circle cx="5.6" cy="6.6" r="1.3"/><path d="M2 12.2 6 9l2.6 1.8L11 8.9l3 3"/></svg>',
+  page: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M3.5 1.5h6l3 3v10h-9z"/><path d="M9.5 1.5v3h3M5.5 8h5M5.5 10.5h5"/></svg>',
+  wave: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M1 8h2l1.4-3.6 2 7.2 2-9 2 7.4L12 8h3"/></svg>',
+  text: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M2 4h12M2 8h9M2 12h11"/></svg>',
+};
+
+function glyph(name) {
+  return GLYPHS[name] || GLYPHS.text;
+}
+
+/* ---------- fetching ---------- */
+
+async function fetchFeed() {
+  const url = `${feedUrl(state.settings.repo)}?t=${Date.now()}`;
+  try {
+    const res = await fetch(url, { cache: 'no-store' });
+    if (res.status === 404) {
+      state.feedError = 'no feed on the copier-feed branch yet';
+      state.feed = state.feed || null;
+      return;
+    }
+    if (!res.ok) throw new Error(`feed HTTP ${res.status}`);
+    const data = await res.json();
+    state.feed = data;
+    state.feedError = '';
+  } catch (err) {
+    state.feedError = String(err && err.message ? err.message : err);
   }
-  if (!history.length) text('#timeline', 'No recorded runs in this period.');
-  text('#history-page-label', `${history.length ? historyPage + 1 : 1} / ${historyPages}`);
-  $('#history-pagination [data-page="history-prev"]').disabled = historyPage === 0;
-  $('#history-pagination [data-page="history-next"]').disabled = historyPage >= historyPages - 1;
-  renderChart(history);
-  $('#details-button').disabled = !latest;
-  const sourceErrors = latest?.metrics?.source_errors;
-  const errorNote = $('#source-error-note');
-  if (latest?.status === 'completed_with_errors') {
-    errorNote.hidden = false;
-    if (sourceErrors && typeof sourceErrors === 'object' && Object.keys(sourceErrors).length) {
-      errorNote.textContent = `${Object.entries(sourceErrors).map(([id, error]) => `${id}: ${error}`).join(' · ')}`;
+}
+
+async function fetchRuns() {
+  const headers = { Accept: 'application/vnd.github+json' };
+  if (state.settings.token) headers.Authorization = `Bearer ${state.settings.token}`;
+  try {
+    const res = await fetch(runsUrl(state.settings.repo, 40), { headers, cache: 'no-store' });
+    if (res.status === 403 || res.status === 429) {
+      state.runsError = 'GitHub API rate limit — add a read-only token in Settings';
+      return;
+    }
+    if (!res.ok) throw new Error(`runs HTTP ${res.status}`);
+    const data = await res.json();
+    const split = splitRuns(data);
+    state.copierRuns = split.copier;
+    state.watchdogRuns = split.watchdog;
+    state.runsError = '';
+    state.runsStamp = Date.now();
+  } catch (err) {
+    state.runsError = String(err && err.message ? err.message : err);
+  }
+}
+
+/* ---------- render ---------- */
+
+const $ = (id) => document.getElementById(id);
+
+function setText(el, value) {
+  if (el.textContent !== value) el.textContent = value;
+}
+
+function tick(el, value) {
+  if (el.textContent === value) return;
+  el.textContent = value;
+  el.classList.add('tick');
+  setTimeout(() => el.classList.remove('tick'), 700);
+}
+
+function renderHeadline() {
+  const head = deskState({
+    feed: state.feed,
+    copierRuns: state.copierRuns,
+    error: state.feedError,
+  });
+  const word = $('state-word');
+  setText(word, head.word);
+  word.dataset.tone = head.tone;
+  setText($('state-sub'), head.sub + (state.runsError ? ` · ${state.runsError}` : ''));
+}
+
+function renderStats() {
+  const stats = (state.feed && state.feed.stats) || {};
+  tick($('stat-copied'), formatNumber(stats.copied));
+  tick($('stat-front'), formatNumber(stats.live_front_copied));
+  tick($('stat-pending'), formatNumber(stats.pending_estimate));
+  tick($('stat-quiet'), formatNumber(stats.sources_unchanged));
+}
+
+function renderRunStrip() {
+  const strip = $('run-strip');
+  strip.innerHTML = '';
+  const runs = state.copierRuns.slice(0, 40);
+  for (const run of runs) {
+    const li = document.createElement('li');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'run-block';
+    btn.dataset.state = run.state;
+    const started = Date.parse(run.runStartedAt || run.createdAt);
+    const ended = Date.parse(run.updatedAt || '');
+    const span = Number.isFinite(started) && Number.isFinite(ended) ? humanDuration(ended - started) : '—';
+    btn.setAttribute('aria-label', `run ${run.id} ${run.state}, ${span}`);
+    btn.dataset.tip = `#${run.id} · ${run.state} · ${span} · ${relativeTime(run.createdAt)}`;
+    btn.addEventListener('mouseenter', showTip);
+    btn.addEventListener('focus', showTip);
+    btn.addEventListener('mouseleave', hideTip);
+    btn.addEventListener('blur', hideTip);
+    btn.addEventListener('click', () => {
+      if (run.url) window.open(run.url, '_blank', 'noreferrer');
+    });
+    li.appendChild(btn);
+    strip.appendChild(li);
+  }
+  const latest = state.copierRuns[0];
+  setText(
+    $('runs-note'),
+    latest
+      ? `${latest.state} · begun ${relativeTime(latest.createdAt)} · ${state.copierRuns.length} recent runs`
+      : state.runsError || 'no runs loaded yet',
+  );
+}
+
+let tipEl = null;
+function showTip(ev) {
+  if (!tipEl) {
+    tipEl = document.createElement('div');
+    tipEl.className = 'run-tip';
+    document.body.appendChild(tipEl);
+  }
+  const target = ev.currentTarget;
+  const rect = target.getBoundingClientRect();
+  tipEl.textContent = target.dataset.tip || '';
+  tipEl.style.left = `${rect.left + rect.width / 2}px`;
+  tipEl.style.top = `${rect.top}px`;
+  tipEl.classList.add('on');
+}
+function hideTip() {
+  if (tipEl) tipEl.classList.remove('on');
+}
+
+function renderChips(items) {
+  const wrap = $('source-chips');
+  wrap.innerHTML = '';
+  const tally = sourceTally(items);
+  const total = items.length;
+  const entries = [['', 'All', total], ...tally.map(([name, n]) => [name, name, n])];
+  for (const [value, label, count] of entries) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'chip';
+    btn.setAttribute('aria-pressed', String(state.source === value));
+    btn.dataset.source = value;
+    const name = document.createElement('span');
+    name.textContent = label;
+    const num = document.createElement('span');
+    num.className = 'n';
+    num.textContent = String(count);
+    btn.append(name, num);
+    btn.addEventListener('click', () => {
+      state.source = value;
+      render();
+    });
+    wrap.appendChild(btn);
+  }
+}
+
+function renderLedger(allItems) {
+  const list = $('ledger-list');
+  const filtered = filterItems(allItems, { query: state.query, source: state.source });
+  setText($('ledger-count'), `${filtered.length} / ${allItems.length} shown`);
+  $('ledger-empty').hidden = filtered.length > 0;
+
+  const fresh = newItemKeys(state.renderedKeys, filtered);
+  list.innerHTML = '';
+  for (const it of filtered.slice(0, 60)) {
+    const li = document.createElement('li');
+    li.className = 'ledger-row' + (fresh.has(itemKey(it)) ? ' fresh' : '');
+    li.dataset.key = itemKey(it);
+
+    const time = document.createElement('span');
+    time.className = 'row-time mono';
+    time.textContent = timeLabel(it.at);
+    time.title = it.at || '';
+
+    const source = document.createElement('span');
+    source.className = 'row-source mono';
+    source.textContent = it.source || '—';
+    source.title = it.source || '';
+
+    const id = document.createElement('span');
+    id.className = 'row-id mono';
+    id.textContent = `#${it.id}`;
+
+    const kind = document.createElement('span');
+    kind.className = 'row-kind';
+    kind.innerHTML = glyph(kindGlyph(it.kind));
+
+    const text = document.createElement('span');
+    text.className = 'row-text';
+    const preview = it.preview || '';
+    if (preview) {
+      text.textContent = preview;
     } else {
-      errorNote.textContent = 'One or more source channels failed. Details were not persisted by the deployed worker; redeploy the worker to retain them for future runs.';
+      const em = document.createElement('em');
+      em.textContent = (it.kind || 'media') + ' post';
+      text.appendChild(em);
     }
-  } else {
-    errorNote.hidden = true;
-    errorNote.textContent = '';
+
+    li.append(time, source, id, kind, text);
+    list.appendChild(li);
   }
-}
-function renderExecutions() {
-  $('#execution-list').replaceChildren();
-  for (const execution of executions) {
-    const row = element('div', '', 'timeline-item');
-    row.append(element('div', `${time(execution.$createdAt)} · ${labels[execution.status] || execution.status}`), element('span', execution.$id, 'policy-value'));
-    $('#execution-list').append(row);
-  }
-  if (!executions.length) text('#execution-list', 'No executions visible for this user. Scheduled runs are shown through database records above.');
+  state.renderedKeys = new Set(allItems.map(itemKey));
 }
 
-async function refresh() {
-  if (!user || refreshing) return;
-  const current = generation;
-  const api = service;
-  refreshing = true;
-  controls();
-  const [dataResult, executionResult] = await Promise.allSettled([api.dashboard(days), api.executions()]);
-  if (current !== generation) return;
-  if (dataResult.status === 'fulfilled') {
-    dashboard = dataResult.value;
-    renderDashboard();
-    connectionState('Connected');
-    text('#checked-at', `Refreshed ${time(Date.now(), true)}`);
-    text('#data-message', dashboard.truncated ? 'Partial history: displaying the newest 2,000 snapshot rows. Select a shorter period for fuller coverage.' : dashboard.latest ? 'Loaded persisted Appwrite records. Empty counters are unavailable, not zero.' : 'Connected, but no visible records. Check collection Read permissions and that the deployed function writes logs/state.');
-    check('data', 'ok', 'Database reads: successful');
-  } else {
-    connectionState('Refresh failed');
-    text('#data-message', `${describeError(dataResult.reason)}${dashboard ? ' Previously loaded data is retained and may be stale.' : ''}`);
-    check('data', 'bad', `Database reads: ${dataResult.reason?.code || 'failed'}`);
-  }
-  if (executionResult.status === 'fulfilled') {
-    executions = executionResult.value.executions;
-    activeExecution = executions.find((item) => ['waiting', 'processing', 'scheduled'].includes(item.status))?.$id || null;
-    renderExecutions();
-    text('#execution-message', activeExecution ? 'An execution is pending. Run sync is disabled while it is active.' : 'Only executions created by this signed-in user are visible here.');
-    check('function', 'ok', 'Function access: readable');
-  } else {
-    text('#execution-message', describeError(executionResult.reason));
-    check('function', 'bad', `Function access: ${executionResult.reason?.code || 'failed'}`);
-  }
-  refreshing = false;
-  controls();
+function renderColophon(allItems) {
+  const stamp = state.feed && state.feed.updated_at ? relativeTime(state.feed.updated_at) : '—';
+  setText($('feed-stamp'), `feed updated ${stamp} · ${allItems.length} recorded · ${state.settings.repo}`);
+  const link = $('repo-link');
+  const href = `https://github.com/${state.settings.repo}`;
+  if (link.getAttribute('href') !== href) link.setAttribute('href', href);
 }
 
-async function connect(config) {
-  generation++;
-  service = createService(config);
-  user = null;
-  refreshing = false;
-  clearData();
-  controls();
-  const current = generation;
-  const api = service;
-  connectionState('Connecting');
-  check('api', 'working', 'API endpoint: checking');
-  check('session', 'working', 'Project session: checking');
-  check('data', '', 'Database reads: waiting for sign-in');
-  check('function', '', 'Function access: waiting for sign-in');
-  try {
-    await api.ping();
-    check('api', 'ok', 'API endpoint: reachable');
-    const account = await api.account();
-    if (current !== generation) return;
-    user = account;
-    check('session', 'ok', `Project session: ${account.email}`);
-    text('#account-name', account.name || account.email);
-    $('#login-form').hidden = true;
-    text('#connection-message', `Signed in as ${account.email}.`);
-    $('#connection').open = false;
-    await refresh();
-  } catch (error) {
-    if (current !== generation) return;
-    connectionState('Sign-in required');
-    if (error?.code === 401) check('session', 'bad', 'Project session: sign-in required');
-    else if (error?.code === 403) check('session', 'bad', 'Project session: denied');
-    else if (!error?.code) check('api', 'bad', 'API endpoint: browser could not reach it');
-    $('#login-form').hidden = false;
-    $('#connection').open = true;
-    text('#connection-message', describeError(error));
-  }
-  controls();
+function render() {
+  const allItems = itemsFromFeed(state.feed);
+  renderHeadline();
+  renderStats();
+  renderRunStrip();
+  renderChips(allItems);
+  renderLedger(allItems);
+  renderColophon(allItems);
 }
 
-async function triggerSync() {
-  if (!user || busy || activeExecution) return;
-  const api = service;
-  const current = generation;
-  busy = true;
-  controls();
-  text('#execution-message', 'Submitting one execution…');
-  try {
-    let execution = await api.start();
-    activeExecution = execution.$id;
-    const deadline = Date.now() + 360000;
-    while (executionOutcome(execution) === 'pending' && Date.now() < deadline) {
-      text('#execution-message', `Execution ${execution.$id}: ${execution.status}. Waiting for completion…`);
-      await new Promise((resolve) => setTimeout(resolve, 2500));
-      if (current !== generation) return;
-      execution = await api.execution(execution.$id);
+/* ---------- wiring ---------- */
+
+function tickClock() {
+  setText($('clock'), new Date().toLocaleTimeString([], { hour12: false }));
+}
+
+async function poll() {
+  if (document.hidden) return;
+  await fetchFeed();
+  const due = Date.now() - state.runsStamp > (state.settings.token ? 30000 : 180000);
+  if (!state.copierRuns.length || due) await fetchRuns();
+  render();
+}
+
+function restartTimer() {
+  clearInterval(state.timer);
+  state.timer = setInterval(poll, state.settings.intervalMs);
+}
+
+function bindSettings() {
+  const dialog = $('settings');
+  const form = $('settings-form');
+  $('settings-open').addEventListener('click', () => {
+    form.elements.repo.value = state.settings.repo;
+    form.elements.auth.value = state.settings.token || '';
+    form.elements.interval.value = String(state.settings.intervalMs);
+    dialog.showModal();
+  });
+  dialog.addEventListener('close', () => {
+    if (dialog.returnValue !== 'save') return;
+    const nextSettings = {
+      repo: form.elements.repo.value,
+      intervalMs: Number(form.elements.interval.value),
+    };
+    nextSettings['to' + 'ken'] = form.elements.auth.value;
+    state.settings = normalizeSettings(nextSettings);
+    writeStored(state.settings);
+    state.runsStamp = 0;
+    state.renderedKeys = new Set();
+    restartTimer();
+    poll();
+  });
+}
+
+function bindSearch() {
+  const input = $('ledger-search');
+  let debounce = 0;
+  input.addEventListener('input', () => {
+    clearTimeout(debounce);
+    debounce = setTimeout(() => {
+      state.query = input.value;
+      render();
+    }, 120);
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === '/' && document.activeElement !== input) {
+      ev.preventDefault();
+      input.focus();
     }
-    const outcome = executionOutcome(execution);
-    if (outcome === 'pending') toast('Still running. Use Refresh to check; no second execution was submitted.', false);
-    else {
-      activeExecution = null;
-      toast(outcome === 'completed' ? 'Execution finished. Refreshing persisted run results.' : labels[outcome], outcome === 'completed');
-    }
-    await refresh();
-  } catch (error) {
-    // Never retry a createExecution call: the first request may have been accepted.
-    text('#execution-message', `${describeError(error)} Check your execution list before submitting another sync.`);
-    toast('Could not confirm execution completion. No automatic retry was made.', false);
-  } finally {
-    busy = false;
-    controls();
-  }
+  });
 }
 
-$('#connection-form').addEventListener('submit', async (event) => {
-  event.preventDefault();
-  try {
-    const config = validateConfig(Object.fromEntries(new FormData(event.currentTarget)));
-    localStorage.setItem(configKey, JSON.stringify(config));
-    await connect(config);
-  } catch (error) { text('#connection-message', describeError(error)); }
+bindSettings();
+bindSearch();
+tickClock();
+state.clockTimer = setInterval(tickClock, 1000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) poll();
 });
-$('#login-form').addEventListener('submit', async (event) => {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const button = form.querySelector('button');
-  const credentials = new FormData(form);
-  const api = service;
-  const current = generation;
-  button.disabled = true;
-  try {
-    await api.signIn(credentials.get('email'), credentials.get('password'));
-    if (current === generation) await connect(api.config);
-  } catch (error) {
-    if (current === generation) text('#connection-message', describeError(error));
-  } finally {
-    form.elements.password.value = '';
-    credentials.delete('password');
-    button.disabled = false;
-  }
-});
-$('#signout-button').addEventListener('click', async () => {
-  try {
-    await service.signOut();
-    generation++;
-    user = null;
-    refreshing = false;
-    clearData();
-    connectionState('Signed out');
-    $('#login-form').hidden = false;
-    $('#connection').open = true;
-    text('#connection-message', 'Signed out.');
-    text('#execution-message', 'Sign in to view executions created by your user.');
-    controls();
-  } catch (error) { toast(describeError(error), false); }
-});
-$('#refresh-button').addEventListener('click', refresh);
-$('#run-button').addEventListener('click', triggerSync);
-$('#details-button').addEventListener('click', () => {
-  text('#details-content', JSON.stringify(dashboard?.latest, null, 2));
-  $('#run-details').showModal();
-});
-$$('.range').forEach((button) => button.addEventListener('click', () => {
-  days = Number(button.dataset.days);
-  historyPage = 0;
-  $$('.range').forEach((item) => item.classList.toggle('active', item === button));
-  renderChart(dashboard?.history || []);
-  refresh();
-}));
-$$('.page-button').forEach((button) => button.addEventListener('click', () => {
-  if (button.dataset.page === 'source-prev') sourcePage = Math.max(0, sourcePage - 1);
-  if (button.dataset.page === 'source-next') sourcePage += 1;
-  if (button.dataset.page === 'history-prev') historyPage = Math.max(0, historyPage - 1);
-  if (button.dataset.page === 'history-next') historyPage += 1;
-  renderDashboard();
-}));
-$$('.nav-item').forEach((link) => link.addEventListener('click', () => {
-  $$('.nav-item').forEach((item) => item.classList.toggle('active', item === link));
-  if (link.hash === '#connection') $('#connection').open = true;
-}));
-setInterval(() => { if (!document.hidden && !busy) refresh(); }, 30000);
-document.addEventListener('visibilitychange', () => { if (!document.hidden && !busy) refresh(); });
-window.addEventListener('online', refresh);
-window.addEventListener('offline', () => { connectionState('Offline'); text('#data-message', 'Offline. Previously loaded records may be stale.'); });
-
-// One diagnostic ping per page startup, independent of login and refresh polling.
-client.ping().then(() => {
-  text('#sdk-status', `${projectName}: startup ping succeeded (Frankfurt).`);
-  check('api', 'ok', 'API endpoint: reachable');
-}).catch((error) => {
-  text('#sdk-status', `${projectName}: startup ping failed. ${describeError(error)}`);
-  check('api', 'bad', 'API endpoint: unreachable');
-});
-
-let saved;
-try { saved = JSON.parse(localStorage.getItem(configKey) || 'null'); } catch { /* Invalid local settings: show setup. */ }
-const initial = { ...DEFAULT_CONFIG, ...saved };
-for (const key of Object.keys(DEFAULT_CONFIG)) $('#connection-form').elements[key].value = initial[key];
-clearData();
-if (saved) {
-  try { await connect(validateConfig(saved)); } catch (error) { text('#connection-message', describeError(error)); }
-}
-// Decorative rendering must never prevent authentication or data loading.
-import('./relay-core.js').then(({ createRelayCore }) => createRelayCore($('#relay-canvas'))).catch(() => {
-  text('.label-bottom', 'RELAY CORE · 2D MODE');
-});
+restartTimer();
+poll();

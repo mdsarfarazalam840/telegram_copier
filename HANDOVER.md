@@ -502,3 +502,19 @@ retried too early.
 - **Supply chain:** all `uses:` pinned to commit SHAs; `requirements*.txt` hash-pinned
   with `pip --require-hashes`; `SECURITY.md` documents the threat model. Repo default
   `GITHUB_TOKEN` permissions are read-only.
+
+### Copied-items feed + Copy Desk UI (2027-01-02 night)
+
+- The copier now records what it copied (`_collect_feed_items`) and `run_loop_local.py`
+  publishes `feed.json` to the `copier-feed` branch via the GitHub contents API (needs
+  `contents: write` on the copier workflow; `GH_TOKEN` + `REPO` are in the copy step env).
+  The file holds `stats` (`copied`, `live_front_copied`, `pending_estimate`,
+  `sources_unchanged`) plus up to 300 newest copied items `{at, source, source_id, id,
+  kind, preview}`.
+- `frontend/` was rewritten as **Copy Desk**: reads only the feed + the public Actions
+  API (repo + optional read-only token in localStorage). Design: ink/parchment, vermilion
+  signal, Instrument Serif + JetBrains Mono, hairline rules, editorial ledger rows.
+  Appwrite and three.js dependencies removed; `vite` 8.4.6, `ws` override 8.23.4
+  (0 known vulnerabilities; the ws alerts disappeared with appwrite/mqtt).
+- Tests: `npm test` (node --test, lib.js) and `npm run test:browser` (playwright, mocked
+  feed/runs) both green; python suite still 205.

@@ -23,12 +23,15 @@ not on a flood wait).
 from __future__ import annotations
 
 import argparse
+import base64
 import importlib.util
 import json
 import os
 import sys
 import time
 import traceback
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +81,94 @@ def _summary(result: dict[str, Any]) -> str:
         "partial",
     )
     return " ".join(f"{key}={result.get(key)}" for key in keys if result.get(key) is not None)
+
+
+FEED_BRANCH = "copier-feed"
+FEED_PATH = "feed.json"
+FEED_MAX_ITEMS = 300
+
+
+def _gh_api(method: str, path: str, payload: dict | None = None, token: str = "") -> tuple[int, Any]:
+    """Tiny GitHub REST call (urllib only). Returns (status, parsed_json_or_text)."""
+    url = f"https://api.github.com/{path.lstrip('/')}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = urllib.request.Request(url, data=data, method=method)
+    request.add_header("Accept", "application/vnd.github+json")
+    request.add_header("Authorization", f"Bearer {token}")
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            body = response.read().decode("utf-8") or "{}"
+            try:
+                return response.status, json.loads(body)
+            except json.JSONDecodeError:
+                return response.status, body
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read().decode("utf-8") or "{}")
+        except Exception:  # noqa: BLE001
+            return exc.code, {}
+
+
+def publish_feed_items(items: list[dict], repo: str, token: str) -> int:
+    """Merge new copied-item entries into feed.json on the copier-feed branch.
+
+    The dashboard reads https://raw.githubusercontent.com/<repo>/copier-feed/feed.json,
+    so the file has to live on a branch that is not protected (main requires a PR).
+    """
+    if not (repo and token and items):
+        return 0
+    status, _ = _gh_api("GET", f"repos/{repo}/git/ref/heads/{FEED_BRANCH}", token=token)
+    if status == 404:
+        status, main_ref = _gh_api("GET", f"repos/{repo}/git/ref/heads/main", token=token)
+        if status != 200 or not isinstance(main_ref, dict):
+            raise RuntimeError(f"cannot read main ref (status {status})")
+        _gh_api(
+            "POST",
+            f"repos/{repo}/git/refs",
+            {"ref": f"refs/heads/{FEED_BRANCH}", "sha": main_ref["object"]["sha"]},
+            token=token,
+        )
+
+    existing_items: list[dict] = []
+    file_sha = ""
+    status, doc = _gh_api("GET", f"repos/{repo}/contents/{FEED_PATH}?ref={FEED_BRANCH}", token=token)
+    if status == 200 and isinstance(doc, dict) and doc.get("content"):
+        file_sha = str(doc.get("sha") or "")
+        try:
+            current = json.loads(base64.b64decode(doc["content"]).decode("utf-8"))
+            existing_items = list(current.get("items") or [])
+        except Exception:  # noqa: BLE001
+            existing_items = []
+
+    merged = list(reversed(items)) + existing_items  # newest first
+    seen: set[tuple] = set()
+    deduped: list[dict] = []
+    for entry in merged:
+        key = (entry.get("source_id"), entry.get("id"), entry.get("at"))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(entry)
+        if len(deduped) >= FEED_MAX_ITEMS:
+            break
+
+    payload = {
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "items": deduped,
+    }
+    body = {
+        "message": f"feed: +{len(items)} copied item(s)",
+        "content": base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii"),
+        "branch": FEED_BRANCH,
+    }
+    if file_sha:
+        body["sha"] = file_sha
+    status, _ = _gh_api("PUT", f"repos/{repo}/contents/{FEED_PATH}", body, token=token)
+    if status not in (200, 201):
+        raise RuntimeError(f"feed write failed (status {status})")
+    return len(items)
 
 
 def _quiet_telethon_mapping_warning() -> None:
@@ -142,6 +233,16 @@ def main() -> int:
         try:
             result = core._run_once_sync(settings)
             print(f"[run {runs}] {_summary(result)}", flush=True)
+            feed_items = result.get("copied_items") or []
+            if feed_items and os.getenv("GH_TOKEN") and os.getenv("REPO"):
+                try:
+                    publish_feed_items(list(feed_items), os.getenv("REPO", ""), os.getenv("GH_TOKEN", ""))
+                    print(f"[run {runs}] feed: +{len(feed_items)} copied item(s)", flush=True)
+                except Exception as exc:  # noqa: BLE001 - the feed must never fail a pass
+                    print(
+                        f"[run {runs}] feed publish failed: {type(exc).__name__}: {exc}",
+                        flush=True,
+                    )
             # A run that copies messages without persisting the checkpoint will
             # copy them again next iteration. That is the only duplicate path left,
             # so shout about it instead of printing a quiet zero.

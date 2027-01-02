@@ -3581,6 +3581,7 @@ async def _run_live_front_for_source(
     max_copies_per_pass: int,
     copied_so_far: int,
     prescan_latest: int,
+    feed: list[dict[str, Any]] | None = None,
 ) -> dict[str, int]:
     """Copy brand-new messages from the newest side of one source.
 
@@ -3633,6 +3634,7 @@ async def _run_live_front_for_source(
     copied = 0
     skipped = 0
     halt: Any = None
+    handled_ids: list[int] = []
     batch = _CopyBatchQueue(client, settings.destination_channel_id, source_id, source_entity_kwargs)
     try:
         for is_album, ids in _group_message_ids(ordered):
@@ -3644,6 +3646,7 @@ async def _run_live_front_for_source(
                 skipped += b_skipped
                 if b_ids:
                     top = max(top, max(b_ids))
+                    handled_ids.extend(int(x) for x in b_ids)
                 if b_halt is not None:
                     halt = b_halt
                     break
@@ -3653,6 +3656,7 @@ async def _run_live_front_for_source(
             skipped += f_skipped
             if f_ids:
                 top = max(top, max(f_ids))
+                handled_ids.extend(int(x) for x in f_ids)
             if f_halt is not None:
                 halt = f_halt
                 break
@@ -3669,6 +3673,7 @@ async def _run_live_front_for_source(
                 skipped += c_skipped
                 if processed:
                     top = max(top, max(processed))
+                    handled_ids.extend(int(x) for x in processed)
             except FloodHalt as exc:
                 halt = exc
                 break
@@ -3678,14 +3683,73 @@ async def _run_live_front_for_source(
             skipped += b_skipped
             if b_ids:
                 top = max(top, max(b_ids))
+                handled_ids.extend(int(x) for x in b_ids)
             if b_halt is not None:
                 halt = b_halt
     finally:
         if copied or skipped:
             _set_source_front(state, key, floor, top)
+        if feed is not None and handled_ids:
+            entity = source_entity_kwargs.get("source_entity")
+            title = str(getattr(entity, "title", "") or getattr(entity, "username", "") or "")
+            _collect_feed_items(feed, key, title, handled_ids, by_id)
     if halt is not None:
         raise halt
     return {"copied": copied, "skipped": skipped, "fetched": len(ordered)}
+
+
+def _feed_preview_text(message: Any, limit: int = 150) -> str:
+    """Short, sanitized preview of a copied message for the public feed."""
+    text = _sanitize_message_text((getattr(message, "message", None) or "").strip()) or ""
+    text = " ".join(text.split())
+    return text[:limit]
+
+
+def _media_kind_of(message: Any) -> str:
+    if getattr(message, "grouped_id", None) is not None:
+        return "album"
+    kind = _sendable_media_kind(message)
+    if kind:
+        return kind
+    if getattr(message, "media", None) is not None:
+        return "media"
+    return "text"
+
+
+def _collect_feed_items(
+    sink: list[dict[str, Any]],
+    source_key: str,
+    source_title: str,
+    ids: Any,
+    by_id: dict[int, Any],
+    limit: int = 200,
+) -> None:
+    """Record what was just copied so the public feed (and the dashboard) can show it."""
+    if len(sink) >= limit:
+        return
+    stamp = (
+        datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    )
+    for raw_id in ids or []:
+        if len(sink) >= limit:
+            break
+        try:
+            mid = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        msg = by_id.get(mid)
+        if msg is None:
+            continue
+        sink.append(
+            {
+                "at": stamp,
+                "source": source_title or source_key,
+                "source_id": source_key,
+                "id": mid,
+                "kind": _media_kind_of(msg),
+                "preview": _feed_preview_text(msg),
+            }
+        )
 
 
 async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict[str, Any]:
@@ -3701,6 +3765,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
     sources_with_new_messages = 0
     sources_unchanged_total = 0
     live_front_copied_total = 0
+    copied_feed: list[dict[str, Any]] = []
     checkpoints_total = 0
     state, state_message_id = await _load_state(client)
     if "sources" not in state:
@@ -3958,6 +4023,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                     max_copies_per_pass=max_copies_per_pass,
                     copied_so_far=copied_total,
                     prescan_latest=latest_id,
+                    feed=copied_feed,
                 )
                 copied_total += live_stats["copied"]
                 live_front_copied_total += live_stats["copied"]
@@ -4102,6 +4168,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                     skipped_invalid_runtime_total += batch_skipped
                     if batch_ids:
                         recent_ids.extend(sorted(batch_ids))
+                        _collect_feed_items(copied_feed, key, source_stats.get("title") or key, batch_ids, dedup_by_id)
                         recent_set.update(batch_ids)
                         cursor_id = max(cursor_id, max(batch_ids))
                         source_state_dirty = True
@@ -4116,6 +4183,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                 skipped_invalid_runtime_total += batch_skipped
                 if batch_ids:
                     recent_ids.extend(sorted(batch_ids))
+                    _collect_feed_items(copied_feed, key, source_stats.get("title") or key, batch_ids, dedup_by_id)
                     recent_set.update(batch_ids)
                     cursor_id = max(cursor_id, max(batch_ids))
                     source_state_dirty = True
@@ -4148,6 +4216,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                                 filtered_links_total += filtered_count
                                 if processed_ids:
                                     recent_ids.extend(processed_ids)
+                                    _collect_feed_items(copied_feed, key, source_stats.get("title") or key, processed_ids, dedup_by_id)
                                     recent_set.update(processed_ids)
                                     cursor_id = max(cursor_id, max(processed_ids))
                                     source_state_dirty = True
@@ -4231,6 +4300,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                             filtered_links_total += filtered_count
                             if processed_ids:
                                 recent_ids.extend(processed_ids)
+                                _collect_feed_items(copied_feed, key, source_stats.get("title") or key, processed_ids, dedup_by_id)
                                 recent_set.update(processed_ids)
                                 cursor_id = max(cursor_id, max(processed_ids))
                                 source_state_dirty = True
@@ -4309,6 +4379,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                     skipped_invalid_runtime_total += skipped_count
                     if processed_ids:
                         recent_ids.extend(processed_ids)
+                        _collect_feed_items(copied_feed, key, source_stats.get("title") or key, processed_ids, dedup_by_id)
                         recent_set.update(processed_ids)
                         cursor_id = max(cursor_id, max(processed_ids))
                         source_state_dirty = True
@@ -4379,6 +4450,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
             skipped_invalid_runtime_total += batch_skipped
             if batch_ids:
                 recent_ids.extend(sorted(batch_ids))
+                _collect_feed_items(copied_feed, key, source_stats.get("title") or key, batch_ids, dedup_by_id)
                 recent_set.update(batch_ids)
                 cursor_id = max(cursor_id, max(batch_ids))
                 source_state_dirty = True
@@ -4585,6 +4657,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
         "state_checkpoints": checkpoints_total,
         "pending_estimate": pending_estimate,
         "live_front_copied": live_front_copied_total,
+        "copied_items": copied_feed,
         "sources": len(settings.source_channel_ids),
         "partial": run_partial,
         "deadline_reached": run_partial,
