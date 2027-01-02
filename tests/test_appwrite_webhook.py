@@ -4837,3 +4837,33 @@ def test_copy_pass_stops_at_max_copies_per_pass(monkeypatch: pytest.MonkeyPatch)
     assert result["copied"] == 3
     assert forward_mock.await_count == 3
     assert result["partial"] == 1  # resumes next pass from the saved cursor
+
+
+# --- "how much is left to copy" metric ---------------------------------------
+
+
+def test_pending_estimate_counts_ids_behind_the_cursor() -> None:
+    module = load_module()
+    state = {
+        "sources": {
+            "-1001": {"last_id": 100},
+            "-1002": {"last_id": 500},   # caught up
+            "-1003": {},                  # no cursor yet -> ignored
+        }
+    }
+    latest = {-1001: 150, -1002: 500, -1003: 999, -1004: 0}
+    assert module._pending_estimate(state, (-1001, -1002, -1003, -1004), latest) == 50
+
+
+def test_pending_estimate_is_zero_when_caught_up() -> None:
+    module = load_module()
+    state = {"sources": {"-1001": {"last_id": 150}}}
+    assert module._pending_estimate(state, (-1001,), {-1001: 150}) == 0
+    # a cursor ahead of the prescan (self-heal window) must not go negative
+    assert module._pending_estimate(state, (-1001,), {-1001: 120}) == 0
+
+
+def test_pending_estimate_sums_across_sources() -> None:
+    module = load_module()
+    state = {"sources": {"-1001": {"last_id": 10}, "-1002": {"last_id": 20}}}
+    assert module._pending_estimate(state, (-1001, -1002), {-1001: 15, -1002: 60}) == 45

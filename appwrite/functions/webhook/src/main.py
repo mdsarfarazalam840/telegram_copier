@@ -3511,6 +3511,33 @@ async def _run_backfill_phase(
     return stats
 
 
+def _pending_estimate(
+    state: dict[str, Any],
+    source_channel_ids: tuple[int, ...],
+    latest_ids_by_source: dict[int, int],
+) -> int:
+    """Rough count of messages still waiting to be copied.
+
+    For each source: newest message id (from the one-call prescan) minus the
+    stored cursor. Message ids are monotonic per channel, so the difference is a
+    good estimate - it also counts service messages, hence "estimate". 0 means
+    every source is caught up.
+    """
+    sources = state.get("sources") or {}
+    pending = 0
+    for source_id in source_channel_ids:
+        latest = int(latest_ids_by_source.get(source_id, 0) or 0)
+        if latest <= 0:
+            continue
+        entry = sources.get(str(source_id)) or {}
+        cursor = int(entry.get("last_id", 0) or 0)
+        if cursor <= 0:
+            continue  # no cursor yet: the first-run window applies, nothing to drain
+        if latest > cursor:
+            pending += latest - cursor
+    return pending
+
+
 async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict[str, Any]:
     copied_total = 0
     skipped_invalid_total = 0
@@ -3979,6 +4006,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                                     "fetched": fetched_total,
                                     "sources_with_new_messages": sources_with_new_messages,
                                     "sources_unchanged": sources_unchanged_total,
+        "pending_estimate": pending_estimate,
         "state_checkpoints": checkpoints_total,
                                     "sources": len(settings.source_channel_ids),
                                     "flood_wait_seconds": int(halt.seconds),
@@ -4279,6 +4307,12 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
             or copy_all_stats.get("deadline_reached")
         )
     )
+    # How much is still left to copy (None when the prescan did not run).
+    pending_estimate = (
+        _pending_estimate(state, settings.source_channel_ids, latest_ids_by_source)
+        if latest_ids_by_source
+        else None
+    )
 
     if changed:
         if (
@@ -4303,6 +4337,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
             sources_with_new_messages=sources_with_new_messages,
             source_errors=source_errors,
             partial=run_partial,
+            pending_estimate=pending_estimate,
             deadline_reached=run_partial,
             backfill_enabled=int(settings.backfill_enabled),
             backfill_sources_done=int(backfill_stats.get("sources_done") or 0),
