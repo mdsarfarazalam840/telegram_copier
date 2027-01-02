@@ -4609,3 +4609,74 @@ def test_run_once_lets_a_real_cancellation_through(monkeypatch: pytest.MonkeyPat
 
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(module._run_once(_run_once_settings(module)))
+
+
+# --- revoked session: fail fast instead of 60 retries over 5 hours ------------
+
+
+def test_run_once_raises_session_auth_error_when_unauthorized(monkeypatch: pytest.MonkeyPatch) -> None:
+    import telethon
+    import telethon.sessions
+
+    module = load_module()
+
+    class UnauthorizedClient(_FakeClient):
+        async def is_user_authorized(self):
+            return False
+
+    monkeypatch.setattr(telethon, "TelegramClient", UnauthorizedClient)
+    monkeypatch.setattr(telethon.sessions, "StringSession", lambda value: value)
+
+    with pytest.raises(module.SessionAuthError) as excinfo:
+        asyncio.run(module._run_once(_run_once_settings(module)))
+    assert "not authorized" in str(excinfo.value)
+
+
+def test_session_auth_error_is_a_runtime_error() -> None:
+    module = load_module()
+    assert issubclass(module.SessionAuthError, RuntimeError)
+
+
+def test_run_loop_aborts_immediately_on_session_auth_error(monkeypatch, tmp_path) -> None:
+    """The loop must stop at once, write copier_fatal=1 and exit 1."""
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location("_run_loop_local", root / "run_loop_local.py")
+    assert spec is not None and spec.loader is not None
+    rll = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rll)
+
+    class SessionAuthError(RuntimeError):
+        pass
+
+    attempts = []
+
+    class FakeSettings:
+        source_channel_ids = (-1001,)
+        destination_channel_id = -2002
+        backfill_time_budget_seconds = 50
+
+    class FakeCore:
+        @staticmethod
+        def _load_settings_from_env():
+            return FakeSettings()
+
+        @staticmethod
+        def _run_once_sync(settings):
+            attempts.append(1)
+            raise SessionAuthError("SESSION_STRING is not authorized")
+
+    FakeCore.SessionAuthError = SessionAuthError
+    monkeypatch.setattr(rll, "load_core", lambda: FakeCore)
+    gh_env = tmp_path / "github_env"
+    monkeypatch.setenv("GITHUB_ENV", str(gh_env))
+    monkeypatch.setattr(sys, "argv", ["run_loop_local.py", "--loop", "--interval", "60", "--max-seconds", "600"])
+
+    rc = rll.main()
+
+    assert rc == 1
+    assert len(attempts) == 1, f"expected fail-fast, got {len(attempts)} attempts"
+    assert "copier_fatal=1" in gh_env.read_text()

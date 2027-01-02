@@ -12,6 +12,9 @@ workflow's recent runs and decides what to do:
     STUCK     a queued run sat untouched for STUCK_QUEUED_MINUTES with nothing
               running -> cancel it so a fresh run can start
     STALE     nothing active and the last run ended long ago -> dispatch a copier run
+    BROKEN    several recent runs failed fast in a row (almost always a revoked
+              SESSION_STRING) -> stop dispatching for BROKEN_COOLDOWN_MINUTES and
+              print an error, instead of starting a new failing run every minute
 
 The workflow state is honoured too: disabled_inactivity is re-enabled, while
 disabled_manually is left alone.
@@ -66,6 +69,9 @@ def evaluate(
     grace_seconds: int = 45,
     stale_run_seconds: int = 330 * 60,
     stuck_queued_seconds: int = 15 * 60,
+    short_failure_seconds: int = 10 * 60,
+    broken_streak: int = 3,
+    broken_cooldown_seconds: int = 30 * 60,
 ) -> dict[str, Any]:
     """Decide what the supervisor should do with the copier runs.
 
@@ -135,9 +141,40 @@ def evaluate(
             "detail": "no copier run has ever run - dispatching the first one",
         }
 
-    latest = max(completed, key=lambda r: str(r.get("updated_at") or r.get("created_at") or ""))
+    def duration_of(run: dict[str, Any]) -> float:
+        created = parse_ts(run.get("created_at"))
+        updated = parse_ts(run.get("updated_at") or run.get("created_at"))
+        if created is None or updated is None:
+            return 0.0
+        return max(0.0, (updated - created).total_seconds())
+
+    ordered = sorted(
+        completed, key=lambda r: str(r.get("updated_at") or r.get("created_at") or ""), reverse=True
+    )
+    # Circuit breaker: a revoked session makes every pass fail within a minute.
+    # Without this the watchdog would dispatch a fresh failing run every cycle.
+    streak = 0
+    for run in ordered:
+        if run.get("conclusion") == "failure" and duration_of(run) < short_failure_seconds:
+            streak += 1
+        else:
+            break
+    latest = ordered[0]
     finished = parse_ts(latest.get("updated_at") or latest.get("created_at"))
     age = max(0.0, (now - finished).total_seconds()) if finished else 999999.0
+    if streak >= broken_streak and age < broken_cooldown_seconds:
+        left = max(0.0, (broken_cooldown_seconds - age) / 60)
+        return {
+            "status": "BROKEN",
+            "dispatch": False,
+            "cancel_ids": [],
+            "detail": (
+                f"{streak} copier runs failed fast in a row (last: run {latest['id']} "
+                f"{latest.get('conclusion')}) - not dispatching for the next {left:.0f} min. "
+                "This usually means SESSION_STRING was revoked: create a new one and update the "
+                "GitHub secret, or dispatch manually once it is fixed."
+            ),
+        }
     if age < grace_seconds:
         return {
             "status": "JUST_DONE",
@@ -282,6 +319,9 @@ def main() -> int:
     stale_run_seconds = _env_int("STALE_RUN_MINUTES", 330) * 60
     stuck_queued_seconds = _env_int("STUCK_QUEUED_MINUTES", 15) * 60
     grace_seconds = _env_int("GRACE_SECONDS", 45)
+    short_failure_seconds = _env_int("SHORT_FAILURE_MINUTES", 10) * 60
+    broken_streak = _env_int("BROKEN_STREAK", 3)
+    broken_cooldown_seconds = _env_int("BROKEN_COOLDOWN_MINUTES", 30) * 60
 
     supervisor = Supervisor(repo)
     deadline = time.monotonic() + (0 if args.once else loop_minutes * 60)
@@ -297,7 +337,7 @@ def main() -> int:
         started = time.monotonic()
         print(
             f"[check {checks}] {datetime.now(timezone.utc).strftime('%H:%M:%SZ')} "
-            f"{_cycle(supervisor, chain_seconds, stale_run_seconds, stuck_queued_seconds, grace_seconds)}",
+            f"{_cycle(supervisor, chain_seconds, stale_run_seconds, stuck_queued_seconds, grace_seconds, short_failure_seconds, broken_streak, broken_cooldown_seconds)}",
             flush=True,
         )
         if args.once:
@@ -318,6 +358,9 @@ def _cycle(
     stale_run_seconds: int,
     stuck_queued_seconds: int,
     grace_seconds: int,
+    short_failure_seconds: int = 600,
+    broken_streak: int = 3,
+    broken_cooldown_seconds: int = 1800,
 ) -> str:
     state = supervisor.check_workflow_state()
     if state != "active":
@@ -329,10 +372,15 @@ def _cycle(
         grace_seconds=grace_seconds,
         stale_run_seconds=stale_run_seconds,
         stuck_queued_seconds=stuck_queued_seconds,
+        short_failure_seconds=short_failure_seconds,
+        broken_streak=broken_streak,
+        broken_cooldown_seconds=broken_cooldown_seconds,
     )
     for run_id in decision["cancel_ids"]:
         supervisor.cancel(run_id)
     line = f"copier={decision['status']}: {decision['detail']}"
+    if decision["status"] == "BROKEN":
+        print(f"::error title=Copier is broken::copier={decision['detail']}", flush=True)
     if decision["dispatch"]:
         ok = supervisor.dispatch_copier(chain_seconds)
         line += " -> dispatched" if ok else " -> DISPATCH FAILED"

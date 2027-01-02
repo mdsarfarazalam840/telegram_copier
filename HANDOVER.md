@@ -429,3 +429,26 @@ Then in `.github/workflows/copier-loop.yml`:
 | `ENABLE_TELEGRAM_STATE_FALLBACK` | `0` | Must be `1` on any runtime without `APPWRITE_*` (GitHub Actions). Without it the checkpoint is neither loaded nor saved, so every run re-copies the window. |
 | `PEER_DIALOGS_PRESCAN` | `1` | One `messages.getPeerDialogs` call returns the latest message id per source, so idle sources cost **no** history fetch. `0` restores one `iter_messages` per source (old behaviour). |
 | `RUN_CADENCE_SECONDS` | `0` | Set to the external-cron period (e.g. `60`) when a cron pings this function every N seconds. Clamps `RUN_TIME_BUDGET_SECONDS` to `cadence - 5` so a run can never overlap the next tick, and disables auto-continue (chaining would create that same overlap). |
+
+### Dead / revoked session handling (2026-12-30 incident)
+
+The Telegram user session was revoked by Telegram at ~14:20 UTC on 2026-12-30. The copier
+then looped `SESSION_STRING is not authorized` 61 times per 5-hour run for two days and the
+workflow still showed green because the exit code needed `failures >= runs`. Fixes:
+
+- `SessionAuthError` (subclass of `RuntimeError`) is raised by `_run_once` for
+  `AuthKeyDuplicatedError` and an unauthorized session.
+- `run_loop_local.py` catches it, prints an `::error::` annotation, writes `copier_fatal=1`
+  to `$GITHUB_ENV`, aborts the loop at once and exits 1. The chain step in
+  `copier-loop.yml` skips chaining when `copier_fatal=1`, so a revoked session does not
+  spawn a new failing run every 5 seconds.
+- Exit code is now 1 when at least half of the passes fail (it used to be green whenever a
+  few early passes succeeded).
+- The watchdog has a circuit breaker: 3 consecutive completed runs that failed in under
+  `SHORT_FAILURE_MINUTES=10` -> `BROKEN`, no dispatch for `BROKEN_COOLDOWN_MINUTES=30`, plus
+  an `::error::` line. After the cooldown it retries once (so fixing the secret and waiting
+  is enough; a manual dispatch works too).
+- Rotating the session: `python generate_session_string.py --qr` (scan the QR in Telegram),
+  then `gh secret set SESSION_STRING -R mdsarfarazalam840/telegram_copier`, then
+  `gh workflow run copier-loop.yml -f loop_seconds=18000`. Never run local scripts with the
+  same SESSION_STRING while the Actions copier is connected.

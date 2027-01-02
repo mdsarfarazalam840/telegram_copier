@@ -196,3 +196,63 @@ def test_check_workflow_state_re_enables_only_inactivity_disabled(monkeypatch) -
     state = sup.check_workflow_state()
     assert state == "active"
     assert dispatched and dispatched[0][:2] == ["gh", "api"]
+
+
+# --- circuit breaker: a revoked session must not spawn a failing run a minute --
+
+
+def _short_failure(run_id: int, *, minutes_ago: float) -> dict:
+    entry = run("completed", run_id=run_id, minutes_ago=minutes_ago, conclusion="failure")
+    created = NOW - timedelta(minutes=minutes_ago)
+    entry["created_at"] = _z(created)
+    entry["updated_at"] = _z(created + timedelta(seconds=40))  # failed fast
+    return entry
+
+
+def test_three_fast_failures_trip_the_breaker() -> None:
+    module = load_supervisor()
+    runs = [
+        _short_failure(1, minutes_ago=6),
+        _short_failure(2, minutes_ago=4),
+        _short_failure(3, minutes_ago=2),
+    ]
+    decision = module.evaluate(runs, NOW)
+    assert decision["status"] == "BROKEN"
+    assert decision["dispatch"] is False
+    assert "SESSION_STRING" in decision["detail"]
+
+
+def test_breaker_retries_after_cooldown() -> None:
+    module = load_supervisor()
+    runs = [
+        _short_failure(1, minutes_ago=50),
+        _short_failure(2, minutes_ago=45),
+        _short_failure(3, minutes_ago=40),  # 40 min ago > 30 min cooldown
+    ]
+    decision = module.evaluate(runs, NOW, broken_cooldown_seconds=30 * 60)
+    assert decision["status"] == "STALE"
+    assert decision["dispatch"] is True
+
+
+def test_breaker_resets_after_a_success() -> None:
+    module = load_supervisor()
+    runs = [
+        run("completed", run_id=1, minutes_ago=10, conclusion="success"),
+        _short_failure(2, minutes_ago=8),
+        _short_failure(3, minutes_ago=5),
+    ]
+    decision = module.evaluate(runs, NOW)
+    assert decision["status"] == "STALE"
+    assert decision["dispatch"] is True
+
+
+def test_long_failures_do_not_trip_the_breaker() -> None:
+    """A 5-hour run that failed at the end is not a 'short fast failure'."""
+    module = load_supervisor()
+    runs = []
+    for i in range(3):
+        entry = run("completed", run_id=10 + i, minutes_ago=30 + i, conclusion="failure")
+        entry["created_at"] = _z(NOW - timedelta(minutes=300 + i))
+        runs.append(entry)
+    decision = module.evaluate(runs, NOW, short_failure_seconds=600)
+    assert decision["status"] == "STALE"

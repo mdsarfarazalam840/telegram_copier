@@ -4652,6 +4652,16 @@ async def _repost_messages_without_forward(
     return copied, skipped, tuple(processed)
 
 
+class SessionAuthError(RuntimeError):
+    """The Telegram session is missing, revoked or no longer authorized.
+
+    Retrying cannot fix this: a fresh SESSION_STRING has to be created and the
+    GitHub secret / Appwrite variable updated. run_loop_local aborts its whole
+    loop when it catches this instead of burning ~60 identical retries over five
+    hours (that is how a revoked session went unnoticed for two days).
+    """
+
+
 def _stop_update_loop(client: Any) -> None:
     """Cancel Telethon's background update loop (best effort).
 
@@ -4695,15 +4705,19 @@ async def _run_once(settings: AppwriteSettings) -> dict[str, Any]:
     try:
         await client.connect()
     except AuthKeyDuplicatedError as exc:
-        raise RuntimeError(
+        raise SessionAuthError(
             "SESSION_STRING invalidated by Telegram (AuthKeyDuplicatedError). "
-            "Generate a NEW session string and set it in Appwrite. "
-            "Ensure the same session is not used from multiple IPs/runtimes."
+            "Generate a NEW session string (generate_session_string.py --qr) and "
+            "update the GitHub secret / Appwrite variable. Keep the session "
+            "exclusive to one runtime - never run a local script with the same one."
         ) from exc
     _stop_update_loop(client)
     try:
         if not await client.is_user_authorized():
-            raise RuntimeError("SESSION_STRING is not authorized. Create a valid user session string first.")
+            raise SessionAuthError(
+                "SESSION_STRING is not authorized. Create a valid user session string first "
+                "(python generate_session_string.py --qr), then update the secret and re-run."
+            )
         destination_entity = await _verify_destination_peer(
             client, settings.destination_channel_id, settings.source_channel_ids
         )

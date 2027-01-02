@@ -116,6 +116,8 @@ def main() -> int:
     deadline = time.monotonic() + max(0, args.max_seconds)
     runs = 0
     hard_failures = 0
+    fatal_session = False
+    session_auth_error = getattr(core, "SessionAuthError", ())
 
     while True:
         started = time.monotonic()
@@ -139,6 +141,23 @@ def main() -> int:
                 if wait:
                     print(f"[run {runs}] flood wait {wait}s - sleeping it off", flush=True)
                     time.sleep(min(wait, 300))
+        except session_auth_error as exc:  # type: ignore[misc]
+            # Retrying cannot fix a revoked/unauthorized session. Abort the whole
+            # loop at once (instead of ~60 identical failures over five hours),
+            # surface it as an error annotation, and tell the chain step not to
+            # start another run.
+            fatal_session = True
+            hard_failures += 1
+            print(f"[run {runs}] FATAL SESSION: {exc}", file=sys.stderr, flush=True)
+            print(f"::error title=Copier halted::SESSION_STRING needs to be rotated - {exc}", flush=True)
+            github_env = os.getenv("GITHUB_ENV")
+            if github_env:
+                try:
+                    with open(github_env, "a", encoding="utf-8") as fh:
+                        fh.write("copier_fatal=1\n")
+                except OSError:
+                    pass
+            break
         except Exception as exc:  # noqa: BLE001 - keep the loop alive like the service does
             hard_failures += 1
             print(f"[run {runs}] FAILED {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
@@ -156,7 +175,12 @@ def main() -> int:
             time.sleep(sleep_for)
 
     print(f"done: runs={runs} failures={hard_failures}", flush=True)
-    return 1 if hard_failures and hard_failures >= runs else 0
+    if fatal_session:
+        return 1
+    # Honest exit code: half or more of the passes failing is a failed run even
+    # if a few early passes succeeded (that used to show a green tick while the
+    # session had already died).
+    return 1 if hard_failures and hard_failures * 2 >= runs else 0
 
 
 if __name__ == "__main__":

@@ -142,6 +142,13 @@ jobs:
           CHAIN_SECONDS: "18000"
         run: |
           set -uo pipefail
+          # A revoked session cannot be fixed by chaining another run - the loop
+          # step wrote copier_fatal=1 and printed an error annotation. Stop here
+          # and let the watchdog retry after its cooldown, once the secret is fixed.
+          if [ "${copier_fatal:-0}" = "1" ]; then
+            echo "not chaining: SESSION_STRING is not authorized - rotate the secret, then re-run"
+            exit 0
+          fi
           failed=0
           # If an earlier chain step already queued a run, do not stack another
           # one - the concurrency group would drop it anyway.
