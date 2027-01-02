@@ -79,7 +79,10 @@ def evaluate(
     Returns {"status", "dispatch", "cancel_ids", "detail"}.
     """
     in_progress = [r for r in runs if r.get("status") == "in_progress"]
-    queued = [r for r in runs if r.get("status") == "queued"]
+    # GitHub reports a run queued by a concurrency group as "pending", not
+    # "queued" - missing that made the watchdog think the copier was idle.
+    QUEUED = ("queued", "pending", "waiting", "requested")
+    queued = [r for r in runs if r.get("status") in QUEUED]
 
     def age_of(run: dict[str, Any]) -> float:
         started = parse_ts(run.get("run_started_at") or run.get("created_at") or run.get("updated_at"))
@@ -281,7 +284,7 @@ class Supervisor:
         for _ in range(5):
             time.sleep(4)
             runs = self.fetch_runs()
-            if any(r.get("status") in ("queued", "in_progress") for r in runs):
+            if any(r.get("status") in ("queued", "pending", "waiting", "in_progress") for r in runs):
                 print("  dispatch verified: new copier run is queued", flush=True)
                 return True
         print("  dispatch sent but no new run appeared after 20s", flush=True)

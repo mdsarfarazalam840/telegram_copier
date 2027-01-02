@@ -256,3 +256,11 @@ def test_long_failures_do_not_trip_the_breaker() -> None:
         runs.append(entry)
     decision = module.evaluate(runs, NOW, short_failure_seconds=600)
     assert decision["status"] == "STALE"
+
+
+def test_pending_run_from_concurrency_is_treated_as_queued() -> None:
+    """GitHub reports concurrency-queued runs as 'pending', not 'queued'."""
+    module = load_supervisor()
+    decision = module.evaluate([run("pending", run_id=3, minutes_ago=0.5)], NOW)
+    assert decision["status"] == "QUEUED"
+    assert decision["dispatch"] is False
