@@ -111,7 +111,7 @@ def _gh_api(method: str, path: str, payload: dict | None = None, token: str = ""
             return exc.code, {}
 
 
-def publish_feed_items(items: list[dict], repo: str, token: str) -> int:
+def publish_feed_items(items: list[dict], repo: str, token: str, stats: dict | None = None) -> int:
     """Merge new copied-item entries into feed.json on the copier-feed branch.
 
     The dashboard reads https://raw.githubusercontent.com/<repo>/copier-feed/feed.json,
@@ -156,6 +156,7 @@ def publish_feed_items(items: list[dict], repo: str, token: str) -> int:
 
     payload = {
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "stats": stats or {},
         "items": deduped,
     }
     body = {
@@ -236,7 +237,26 @@ def main() -> int:
             feed_items = result.get("copied_items") or []
             if feed_items and os.getenv("GH_TOKEN") and os.getenv("REPO"):
                 try:
-                    publish_feed_items(list(feed_items), os.getenv("REPO", ""), os.getenv("GH_TOKEN", ""))
+                    stats_snapshot = {
+                        k: result.get(k)
+                        for k in (
+                            "copied",
+                            "fetched",
+                            "pending_estimate",
+                            "live_front_copied",
+                            "sources_unchanged",
+                            "sources",
+                            "partial",
+                            "halted",
+                            "flood_wait_seconds",
+                        )
+                    }
+                    publish_feed_items(
+                        list(feed_items),
+                        os.getenv("REPO", ""),
+                        os.getenv("GH_TOKEN", ""),
+                        stats_snapshot,
+                    )
                     print(f"[run {runs}] feed: +{len(feed_items)} copied item(s)", flush=True)
                 except Exception as exc:  # noqa: BLE001 - the feed must never fail a pass
                     print(

@@ -1636,10 +1636,28 @@ def _peer_dialogs_prescan_enabled() -> bool:
     return os.getenv("PEER_DIALOGS_PRESCAN", "1").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _dialog_titles(result: Any) -> dict[int, str]:
+    """Titles of the chats in a GetPeerDialogs response (free, same payload)."""
+    try:
+        from telethon.utils import get_peer_id
+    except Exception:  # pragma: no cover
+        return {}
+    titles: dict[int, str] = {}
+    for chat in getattr(result, "chats", None) or []:
+        try:
+            title = getattr(chat, "title", None) or getattr(chat, "username", None)
+            if title:
+                titles[int(get_peer_id(chat))] = str(title)
+        except Exception:
+            continue
+    return titles
+
+
 async def _latest_message_ids(
     client: Any,
     source_ids: tuple[int, ...],
     resolved_entities: dict[int, Any],
+    titles_out: dict[int, str] | None = None,
 ) -> dict[int, int]:
     """One `messages.getPeerDialogs` call -> {source_id: latest_message_id}.
 
@@ -1673,6 +1691,8 @@ async def _latest_message_ids(
             latest[int(get_peer_id(peer))] = top
         except Exception:
             continue
+    if titles_out is not None:
+        titles_out.update(_dialog_titles(result))
     return latest
 
 
@@ -3582,6 +3602,7 @@ async def _run_live_front_for_source(
     copied_so_far: int,
     prescan_latest: int,
     feed: list[dict[str, Any]] | None = None,
+    source_title: str = "",
 ) -> dict[str, int]:
     """Copy brand-new messages from the newest side of one source.
 
@@ -3691,8 +3712,10 @@ async def _run_live_front_for_source(
             _set_source_front(state, key, floor, top)
         if feed is not None and handled_ids:
             entity = source_entity_kwargs.get("source_entity")
-            title = str(getattr(entity, "title", "") or getattr(entity, "username", "") or "")
-            _collect_feed_items(feed, key, title, handled_ids, by_id)
+            title = source_title or str(
+                getattr(entity, "title", "") or getattr(entity, "username", "") or ""
+            )
+            _collect_feed_items(feed, key, title or key, handled_ids, by_id)
     if halt is not None:
         raise halt
     return {"copied": copied, "skipped": skipped, "fetched": len(ordered)}
@@ -3790,11 +3813,18 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
     force_full_copy = _force_full_lookback_copy()
     use_snapshot_recovery = _is_snapshot_recovery_enabled()
     # One cheap call that tells us which sources actually have new posts.
-    latest_ids_by_source = (
-        await _latest_message_ids(client, settings.source_channel_ids, resolved_source_entities)
-        if _peer_dialogs_prescan_enabled() and not settings.copy_all and not settings.copy_date
-        else {}
-    )
+    channel_titles: dict[int, str] = {}
+    latest_ids_by_source: dict[int, int] = {}
+    if _peer_dialogs_prescan_enabled() and not settings.copy_all and not settings.copy_date:
+        try:
+            latest_ids_by_source = await _latest_message_ids(
+                client, settings.source_channel_ids, resolved_source_entities, titles_out=channel_titles
+            )
+        except TypeError:
+            # older/stubbed signature without the titles sink
+            latest_ids_by_source = await _latest_message_ids(
+                client, settings.source_channel_ids, resolved_source_entities
+            )
     run_window_ids_by_source: dict[str, list[int]] = {str(source_id): [] for source_id in settings.source_channel_ids}
     recent_snapshot_ids_by_source = (
         await _load_recent_run_snapshot_ids(client=client, lookback_minutes=settings.lookback_minutes)
@@ -3979,6 +4009,8 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                 source_title = getattr(source_entity, "title", None) or getattr(source_entity, "username", None)
                 if source_title:
                     source_stats["title"] = str(source_title)
+            if not source_stats.get("title") and channel_titles.get(source_id):
+                source_stats["title"] = str(channel_titles[source_id])
             source_entity_kwargs = (
                 {"source_entity": source_entity}
                 if source_id in resolved_source_entities
@@ -4024,6 +4056,7 @@ async def _copy_source_messages(client: Any, settings: AppwriteSettings) -> dict
                     copied_so_far=copied_total,
                     prescan_latest=latest_id,
                     feed=copied_feed,
+                    source_title=str(source_stats.get("title") or ""),
                 )
                 copied_total += live_stats["copied"]
                 live_front_copied_total += live_stats["copied"]
